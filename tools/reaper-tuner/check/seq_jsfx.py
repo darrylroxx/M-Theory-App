@@ -25,11 +25,15 @@ def case(label, notes, dur, amps, ring, kw):
         sh = [(t, f) for t, f in r.shown if lo < t <= hi]
         want = nm(midi_hz(m))
         first = next((t - lo for t, f in sh if f and nm(f) == want and all(nm(g) == want for u, g in sh if u >= t and g)), None)
-        wrong = sorted({nm(f) for t, f in sh if f and nm(f) != want})
+        # until the new pluck has a reading, the previous note stays on screen (no flicker): not a wrong note
+        prev = nm(midi_hz(notes[i - 1])) if i else None
+        held = [t - lo for t, f in sh if f and nm(f) == prev and (first is None or t - lo < first)]
+        wrong = sorted({nm(f) for t, f in sh if f and nm(f) != want and not (nm(f) == prev and t - lo in held)})
         settled = [cents(f, midi_hz(m) * math.sqrt(1 + kw.get('B', 1e-4))) for t, f in sh if t > lo + 0.8 and f]
         err = f'{max(abs(e) for e in settled):.2f}' if settled else '-'
         if first is None or wrong: bad += 1
-        print(f'  {want:4s} right from {first if first is None else round(first, 2)} s, worst after 0.8 s {err} c, others shown: {wrong}')
+        hold = f', {prev} kept until {max(held):.2f} s' if held else ''
+        print(f'  {want:4s} right from {first if first is None else round(first, 2)} s{hold}, worst after 0.8 s {err} c, others shown: {wrong}')
     end = len(notes) * dur
     off = next((round(t - end, 2) for t, f in r.shown if t > end and f == 0), None)
     print(f'  silence: blank after {off} s', flush=True)

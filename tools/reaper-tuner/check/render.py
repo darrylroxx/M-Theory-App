@@ -30,6 +30,7 @@ def frame(fx, w=720, h=430, sound=True, hop_db=-30.0, disp=0.0, mouse=None, step
         if sound:
             fx['ana_count'] = fx['ana_count'] + 1
             fx['hop_db'] = hop_db
+            fx['hop_pk'] = 10 ** ((hop_db + 10) / 20)
             fx['disp'] = disp
         R.begin_frame(w, h)
         R.clipped, R.texts = [], []
@@ -109,11 +110,11 @@ def main():
     # options menu: in tune within 3 cents
     fx = make()
     R = fx.R
-    R.menu_answers = [8]
+    R.menu_answers = [10]
     frame(fx, disp=0, mouse=(650, 28))
     text, items = R.menus[-1]
     print('options menu:', [(i[0], i[1], i[2], i[4]) for i in items])
-    print('in-tune window after item 8:', fx['slider5'])
+    print('in-tune window after item 10:', fx['slider5'])
     # output button toggles mute
     fx = make()
     frame(fx, disp=0, mouse=(530, 28))

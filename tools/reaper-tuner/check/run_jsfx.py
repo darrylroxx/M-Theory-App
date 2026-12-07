@@ -13,8 +13,43 @@ def cents(f, ref):
     return 1200 * math.log2(f / ref)
 
 
+class HostRun:
+    """The same, through a real JSFX engine: TUNER_HOST names a host program built on ysfx (which compiles the
+    script with REAPER's own EEL2 compiler from WDL). See host/tunerhost.cpp."""
+    def __init__(self, sig, sr, right=None, sliders=None, block=256):
+        import subprocess, tempfile
+        sig = np.asarray(sig, float)
+        right = sig if right is None else np.asarray(right, float)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'in.f64')
+            np.stack([sig, right], axis=1).astype('<f8').tofile(path)
+            cmds = [f'load {JSFX}']
+            for k, v in (sliders or {}).items():
+                cmds.append(f'slider {int(k.replace("slider", ""))} {v}')
+            cmds += [f'srate {sr}', f'process {path} 2', 'quit']
+            res = subprocess.run([os.environ['TUNER_HOST']], input='\n'.join(cmds) + '\n', capture_output=True,
+                                 text=True, timeout=3600)
+            if 'COMPILED 1' not in res.stdout:
+                raise RuntimeError('the engine did not compile the effect:\n' + res.stdout[-3000:] + res.stderr[-3000:])
+            self.shown = []
+            for line in res.stdout.splitlines():
+                if line.startswith('A '):
+                    p = line.split()   # A seconds shown [more]
+                    self.shown.append((float(p[1]), float(p[2])))
+                elif line.startswith('LOG'):
+                    print(line)
+            o = np.fromfile(path + '.out', dtype='<f8').reshape(-1, 2)
+            self.out = (o[:, 0], o[:, 1])
+        self.sr = sr
+
+
 class Run:
     """The effect, fed a signal; .shown = [(seconds, Hz shown or 0)] after each analysis."""
+    def __new__(cls, *a, **kw):
+        if os.environ.get('TUNER_HOST'):
+            return HostRun(*a, **kw)
+        return super().__new__(cls)
+
     def __init__(self, sig, sr, right=None, sliders=None, block=256):
         fx = eel2py.Effect(JSFX, srate=sr)
         for k, v in (sliders or {}).items():

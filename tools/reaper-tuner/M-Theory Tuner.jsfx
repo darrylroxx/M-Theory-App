@@ -13,14 +13,19 @@ author: M-Theory
 //    string's upper partials run sharp, which pulls a period reading sharp (most on a bass); the first partial
 //    is what you tune. If the first partial is weak (a bass through a small speaker) it reads the partials it
 //    can hear and works back to the first one.
-//  - a new pluck starts the reading afresh, so changing strings is quick
+//  - a new pluck (the sound much louder, or its high partials back) starts the reading afresh: a different
+//    note shows at once, the same note again keeps its reading until the new pluck gives a precise one
+//  - when the next string is plucked while the last one still rings, a comb filter takes the last note out
+//    (every partial of it: each sample minus the one a period before), so the new note is read on its own
+//  - the work of each look is spread over several short steps, so no one audio block takes long (small
+//    buffers at low latency)
 
 slider1:0<0,14,1{Chromatic (any note),Guitar - Standard (E A D G B E),Guitar - Drop D (D A D G B E),Guitar - Half step down (Eb Ab Db Gb Bb Eb),Guitar - Whole step down (D G C F A D),Guitar - Drop C (C G C F A D),Guitar - Open G (D G D G B D),Guitar - Open D (D A D F# A D),Guitar - DADGAD (D A D G A D),Guitar - 7-string (B E A D G B E),Bass - 4-string (E A D G),Bass - 4-string Drop D (D A D G),Bass - 5-string (B E A D G),Bass - Half step down (Eb Ab Db Gb),Bass - 6-string (B E A D G C)}>Tuning
 slider2:440<415,466,0.1>A4 reference (Hz)
 slider3:0<0,1,1{Pass the sound through,Mute while tuning}>Output
 slider4:0<0,2,1{Both channels,Left only,Right only}>-Input channel
 slider5:2<1,5,1>-In-tune window (cents)
-slider6:0<0,1,1{Sharps,Flats}>-Note names
+slider6:0<0,2,1{Automatic (flats for the half-step-down tunings),Sharps,Flats}>-Note names
 
 in_pin:left input
 in_pin:right input
@@ -52,6 +57,10 @@ TMENU = 105320;  // the tunings' names (in the menu)
 NNSH = 105340;   // note names with sharps
 NNFL = 105360;   // note names with flats
 STRN = 105400;   // the chosen tuning's strings
+YBUF = 106496;   // the window with the string that rang before the latest pluck taken out, 4096
+NSDB2 = 110592;  // a copy of NSDB, 4096
+KEYI2 = 114688;  // a copy of KEYI, 1300
+KEYV2 = 116000;  // a copy of KEYV, 1300
 
 WIN = 4096;      // analysis window (working samples)
 HOP = 1024;      // analyse every HOP working samples
@@ -59,25 +68,9 @@ RINGLEN = 16384;
 FMIN = 25;
 FMAX = 1500;
 KTH = 0.93;
+STEPGAP = 64;    // samples between the steps of one look
 
-// the working rate: every dec-th sample, 20-32 kHz
-dec = max(1, floor(srate/20000));
-wrate = srate/dec;
-
-// DC blocker
-hpR = exp(-2*$pi*10/srate);
-// two low-pass biquads (a 4th-order Butterworth) at 4 kHz, or lower for a low working rate
-lpf = min(4000, 0.4*wrate);
-lw0 = 2*$pi*lpf/srate;
-lcs = cos(lw0);
-lal = sin(lw0)/(2*0.5412);
-la0 = 1 + lal;
-fa_b0 = (1 - lcs)/2/la0; fa_b1 = 2*fa_b0; fa_b2 = fa_b0; fa_a1 = -2*lcs/la0; fa_a2 = (1 - lal)/la0;
-lal = sin(lw0)/(2*1.3066);
-la0 = 1 + lal;
-fb_b0 = (1 - lcs)/2/la0; fb_b1 = 2*fb_b0; fb_b2 = fb_b0; fb_a1 = -2*lcs/la0; fb_a2 = (1 - lal)/la0;
-
-// Hann windows
+// Hann windows (the same at any sample rate)
 hsum1 = 0;
 ii = 0;
 loop(WIN, HANN1[ii] = 0.5 - 0.5*cos(2*$pi*ii/(WIN - 1)); hsum1 += HANN1[ii]; ii += 1;);
@@ -85,20 +78,52 @@ hsum2 = 0;
 ii = 0;
 loop(2*WIN, HANN2[ii] = 0.5 - 0.5*cos(2*$pi*ii/(2*WIN - 1)); hsum2 += HANN2[ii]; ii += 1;);
 
-// state
-hx = 0; hy = 0;
-z1a = 0; z2a = 0; z1b = 0; z2b = 0;
-dcount = 0;
-wpos = 0;          // working samples written
-since = 0;
-onset_pos = 0;     // where the latest pluck started
-prev_hdb = -200;
-hop_db = -200;     // the newest hop's level (shown as the input level)
-disp = 0;          // the reading shown (Hz, smoothed), 0 = none
-lastraw = 0;
-age = 0;
+// everything that depends on the sample rate, and a clean start. Run when the effect loads, and again from
+// @block if the project's sample rate changes (@init may not run again then, because of ext_noinit).
+function rate_setup() local(lw0, lcs, lal, la0)
+(
+  rate_now = srate;
+  // the working rate: every dec-th sample, 20-32 kHz
+  dec = max(1, floor(srate/20000));
+  wrate = srate/dec;
+  // DC blocker
+  hpR = exp(-2*$pi*10/srate);
+  // two low-pass biquads (a 4th-order Butterworth) at 4 kHz, or lower for a low working rate
+  lpf = min(4000, 0.4*wrate);
+  lw0 = 2*$pi*lpf/srate;
+  lcs = cos(lw0);
+  lal = sin(lw0)/(2*0.5412);
+  la0 = 1 + lal;
+  fa_b0 = (1 - lcs)/2/la0; fa_b1 = 2*fa_b0; fa_b2 = fa_b0; fa_a1 = -2*lcs/la0; fa_a2 = (1 - lal)/la0;
+  lal = sin(lw0)/(2*1.3066);
+  la0 = 1 + lal;
+  fb_b0 = (1 - lcs)/2/la0; fb_b1 = 2*fb_b0; fb_b2 = fb_b0; fb_a1 = -2*lcs/la0; fb_a2 = (1 - lal)/la0;
+
+  // state
+  hx = 0; hy = 0;
+  z1a = 0; z2a = 0; z1b = 0; z2b = 0;
+  dcount = 0;
+  wpos = 0;          // working samples written
+  since = 0;
+  onset_pos = 0;     // where the latest pluck started (the start of the hop it was heard in)
+  clean_pos = 0;     // the end of that hop: from here on there is nothing of the sound before it
+  oldper = 0;        // the period of the note shown before the latest pluck (working samples), 0 = none
+  prev_hdb = -200; prev_hdb2 = -200; prev_hdb3 = -200;   // the last three hops' levels
+  prev_hhi = -200; prev_hhi2 = -200; prev_hhi3 = -200;   // and their highs
+  hop_db = -200;     // the newest hop's level
+  pk = 0;            // the input's peak so far in this hop
+  hop_pk = 0;        // the newest hop's peak (shown as the input level)
+  disp = 0;          // the reading shown (Hz, smoothed), 0 = none
+  precise = 0;       // 1 once the reading shown comes from the first partial itself
+  cur = 0;           // 1 once the reading shown comes from the latest pluck
+  nrough = 0;        // rough readings in a row
+  lastraw = 0;
+  age = 0;
+  a_st = 0;          // the next step of the look in progress (0 = none)
+  memset(RINGB, 0, RINGLEN);
+);
+rate_setup();
 ana_count = 0;
-memset(RINGB, 0, RINGLEN);
 
 // tunings
 function tdef(t, n, s1, s2, s3, s4, s5, s6, s7, nm, mn) local(b)
@@ -133,6 +158,7 @@ g_tun_loaded = -1;
 g_pin = -1;
 g_audio_t = -1000;
 g_sound_t = -1000;
+g_clip_t = -1000;
 
 // ---------------------------------------------------------------------------------------------------------
 // the pitch detector (audio thread only)
@@ -145,115 +171,139 @@ function interp(j) local(y0, y1, y2, dd)
   abs(dd) > 0.000000000001 ? j + 0.5*(y0 - y2)/dd : j;
 );
 
-// what is shown: eased towards a steady reading; a jump of a semitone or more waits for a second reading
-// that agrees; blank after 0.6 s with nothing
-function show(f) local(cc)
+// what is shown. p = 1 for a reading of the first partial itself (precise), 0 for one from the period alone
+// (rough: a stiff string's period reads a little sharp, most on a bass, and most just after the pluck).
+//  - a steady reading is eased towards; a jump of a semitone or more waits for a second reading that agrees
+//  - the first precise reading of a pluck replaces what was shown, and after that rough ones don't move it
+//    (unless the precise ones stop coming for a while)
+//  - after a new pluck: a different note shows at once; the same note again (tuning, plucking over and
+//    over) keeps what was shown until the new pluck has a precise reading
+//  - blank after 0.6 s with nothing
+function show(f, p) local(cc, rough_ok)
 (
   f > 0 ? (
+    p ? ( nrough = 0; ) : ( nrough += 1; );
+    rough_ok = nrough >= 6;
     disp <= 0 ? (
-      disp = f;
+      disp = f; precise = p; cur = 1;
     ) : (
       cc = 1200*log(f/disp)/log(2);
-      abs(cc) < 50 ? (
-        disp *= 2^(0.25*cc/1200);
+      !cur ? (
+        (abs(cc) >= 50 || p || rough_ok) ? ( disp = f; precise = p; cur = 1; );
+      ) : abs(cc) < 50 ? (
+        p ? (
+          precise ? ( disp *= 2^(0.25*cc/1200); ) : ( disp = f; precise = 1; );
+        ) : (
+          (!precise || rough_ok) ? ( disp *= 2^(0.25*cc/1200); precise = 0; );
+        );
       ) : (
-        (lastraw > 0 && abs(1200*log(f/lastraw)/log(2)) < 30) ? (disp = f);
+        (lastraw > 0 && abs(1200*log(f/lastraw)/log(2)) < 30) ? ( disp = f; precise = p; );
       );
     );
     lastraw = f;
     age = 0;
   ) : (
     age += 1;
-    age*HOP/wrate > 0.6 ? (disp = 0);
+    age*HOP/wrate > 0.6 ? ( disp = 0; );
   );
 );
 
 // the first partial's frequency, from its phase now and half a window ago. Under 70 Hz the window is twice
 // as long once there is enough of the note (to tell it from mains hum next to it). If the first partial is
 // weak, the partials that are there are fitted to a stiff string (partial k at k*f*(1 + b*k^2), near enough)
-// and the first partial is read off the fit. 0 if it cannot tell.
-function phase_freq(f)
-  local(res, have, len, hw, hs, span, nb, ob, ss, nn, x0, x1, hh, rms, kmax, k, done, np, om, cw, sw,
-        cr, ci, tt, c1r, c1i, c0r, c0i, a1, a0, amp, ok, dph, g, jj, ws, swt, mx, my, vxx, vxy, xk, yk, bb)
+// and the first partial is read off the fit.
+// In steps, one partial at a time (to spread the work): pf_begin(f) (0 if there is not enough of the note
+// yet), pf_step() while pf_left, then pf_end(): the frequency, or 0 if it cannot tell.
+function pf_begin(f) local(have, ss, nn, x0)
 (
-  res = 0;
-  have = wpos - onset_pos;
-  len = WIN; hw = HANN1; hs = hsum1;
-  (f < 70 && have >= 3*WIN) ? ( len = 2*WIN; hw = HANN2; hs = hsum2; );
-  span = len/2;
-  have >= len + span ? (
-    nb = wpos - len;
-    ob = wpos - len - span;
+  pf_f = f; pf_res = 0; pf_strong = 0; pf_np = 0; pf_k = 1;
+  have = a_wpos - clean_pos;
+  pf_len = WIN; pf_hw = HANN1; pf_hs = hsum1;
+  (f < 70 && have >= 3*WIN) ? ( pf_len = 2*WIN; pf_hw = HANN2; pf_hs = hsum2; );
+  pf_span = pf_len/2;
+  pf_left = have >= pf_len + pf_span;
+  pf_left ? (
+    pf_nb = a_wpos - pf_len;
+    pf_ob = a_wpos - pf_len - pf_span;
     ss = 0; nn = 0;
-    loop(len, x0 = RINGB[(nb + nn) & RMASK]; ss += x0*x0; nn += 1;);
-    rms = sqrt(ss/len + 0.00000000000000000001);
-    kmax = max(1, min(6, floor(1500/f)));
-    np = 0; done = 0; k = 1;
-    while (k <= kmax && !done) (
-      om = 2*$pi*k*f/wrate;
-      cw = cos(om); sw = sin(om);
-      cr = 1; ci = 0;
-      c1r = 0; c1i = 0; c0r = 0; c0i = 0;
-      nn = 0;
-      loop(len,
-        hh = hw[nn];
-        x1 = RINGB[(nb + nn) & RMASK]*hh;
-        x0 = RINGB[(ob + nn) & RMASK]*hh;
-        c1r += x1*cr; c1i += x1*ci;
-        c0r += x0*cr; c0i += x0*ci;
-        tt = cr*cw + ci*sw;
-        ci = ci*cw - cr*sw;
-        cr = tt;
-        nn += 1;
-      );
-      a1 = sqrt(c1r*c1r + c1i*c1i);
-      a0 = sqrt(c0r*c0r + c0i*c0i);
-      amp = 2*a1/hs;
-      ok = a0 >= 0.25*a1 && amp >= 0.02*rms;
-      ok ? (
-        dph = atan2(c1i, c1r) - atan2(c0i, c0r) - om*span;
-        dph += $pi;
-        dph -= 2*$pi*floor(dph/(2*$pi));
-        dph -= $pi;
-        g = (om + dph/span)*wrate/(2*$pi);
-        ok = abs(1200*log(g/(k*f))/log(2)) <= 30;
-      );
-      (k == 1 && ok && amp >= 0.35*rms) ? (
-        // a strong first partial: its own frequency
-        res = abs(1200*log(g/f)/log(2)) <= 20 ? g : 0;
-        done = 1;
-      ) : (
-        ok ? ( PARK[np] = k; PARG[np] = g; PARA[np] = amp; np += 1; );
-      );
-      k += 1;
-    );
-    (!done && np >= 2) ? (
-      // a weak first partial: fit g_k/k = a + b*k^2 (weighted by level) and read k = 1 off the fit
-      swt = 0; mx = 0; my = 0; jj = 0;
-      loop(np,
-        ws = PARA[jj]*PARA[jj];
-        swt += ws; mx += ws*PARK[jj]*PARK[jj]; my += ws*PARG[jj]/PARK[jj];
-        jj += 1;
-      );
-      mx /= swt; my /= swt;
-      vxx = 0; vxy = 0; jj = 0;
-      loop(np,
-        ws = PARA[jj]*PARA[jj];
-        xk = PARK[jj]*PARK[jj];
-        yk = PARG[jj]/PARK[jj];
-        vxx += ws*(xk - mx)*(xk - mx);
-        vxy += ws*(xk - mx)*(yk - my);
-        jj += 1;
-      );
-      bb = vxx > 0 ? vxy/vxx : 0;
-      g = my + bb*(1 - mx);
-      res = abs(1200*log(g/f)/log(2)) <= 20 ? g : 0;
-    );
+    loop(pf_len, x0 = RINGB[(pf_nb + nn) & RMASK]; ss += x0*x0; nn += 1;);
+    pf_rms = sqrt(ss/pf_len + 0.00000000000000000001);
+    pf_kmax = max(1, min(6, floor(1500/f)));
   );
-  res;
+  pf_left;
 );
 
-// the level of one frequency in the window being analysed (Hann-windowed)
+function pf_step()
+  local(om, cw, sw, cr, ci, c1r, c1i, c0r, c0i, nn, hh, x1, x0, tt, a1, a0, amp, ok, dph, g)
+(
+  om = 2*$pi*pf_k*pf_f/wrate;
+  cw = cos(om); sw = sin(om);
+  cr = 1; ci = 0;
+  c1r = 0; c1i = 0; c0r = 0; c0i = 0;
+  nn = 0;
+  loop(pf_len,
+    hh = pf_hw[nn];
+    x1 = RINGB[(pf_nb + nn) & RMASK]*hh;
+    x0 = RINGB[(pf_ob + nn) & RMASK]*hh;
+    c1r += x1*cr; c1i += x1*ci;
+    c0r += x0*cr; c0i += x0*ci;
+    tt = cr*cw + ci*sw;
+    ci = ci*cw - cr*sw;
+    cr = tt;
+    nn += 1;
+  );
+  a1 = sqrt(c1r*c1r + c1i*c1i);
+  a0 = sqrt(c0r*c0r + c0i*c0i);
+  amp = 2*a1/pf_hs;
+  ok = a0 >= 0.25*a1 && amp >= 0.02*pf_rms;
+  ok ? (
+    dph = atan2(c1i, c1r) - atan2(c0i, c0r) - om*pf_span;
+    dph += $pi;
+    dph -= 2*$pi*floor(dph/(2*$pi));
+    dph -= $pi;
+    g = (om + dph/pf_span)*wrate/(2*$pi);
+    ok = abs(1200*log(g/(pf_k*pf_f))/log(2)) <= 30;
+  );
+  (pf_k == 1 && ok && amp >= 0.35*pf_rms) ? (
+    // a strong first partial: its own frequency
+    pf_res = abs(1200*log(g/pf_f)/log(2)) <= 20 ? g : 0;
+    pf_strong = 1;
+    pf_left = 0;
+  ) : (
+    ok ? ( PARK[pf_np] = pf_k; PARG[pf_np] = g; PARA[pf_np] = amp; pf_np += 1; );
+    pf_k += 1;
+    pf_left = pf_k <= pf_kmax;
+  );
+);
+
+function pf_end() local(swt, mx, my, vxx, vxy, xk, yk, ws, jj, bb, g)
+(
+  (!pf_strong && pf_np >= 2) ? (
+    // a weak first partial: fit g_k/k = a + b*k^2 (weighted by level) and read k = 1 off the fit
+    swt = 0; mx = 0; my = 0; jj = 0;
+    loop(pf_np,
+      ws = PARA[jj]*PARA[jj];
+      swt += ws; mx += ws*PARK[jj]*PARK[jj]; my += ws*PARG[jj]/PARK[jj];
+      jj += 1;
+    );
+    mx /= swt; my /= swt;
+    vxx = 0; vxy = 0; jj = 0;
+    loop(pf_np,
+      ws = PARA[jj]*PARA[jj];
+      xk = PARK[jj]*PARK[jj];
+      yk = PARG[jj]/PARK[jj];
+      vxx += ws*(xk - mx)*(xk - mx);
+      vxy += ws*(xk - mx)*(yk - my);
+      jj += 1;
+    );
+    bb = vxx > 0 ? vxy/vxx : 0;
+    g = my + bb*(1 - mx);
+    pf_res = abs(1200*log(g/pf_f)/log(2)) <= 20 ? g : 0;
+  );
+  pf_res;
+);
+
+// the level of one frequency in the window being analysed (sigbuf, Hann-windowed)
 function bin_amp(f, n) local(om, cw, sw, cr, ci, hw, hc, hs, tt, re, im, ii, v, nx)
 (
   om = 2*$pi*f/wrate; cw = cos(om); sw = sin(om);
@@ -262,8 +312,8 @@ function bin_amp(f, n) local(om, cw, sw, cr, ci, hw, hc, hs, tt, re, im, ii, v, 
   v = 1; tt = 0;     // the window's rotation (cos, sin)
   re = 0; im = 0; ii = 0;
   loop(n,
-    re += ABUF[ii]*(0.5 - 0.5*v)*cr;
-    im += ABUF[ii]*(0.5 - 0.5*v)*ci;
+    re += sigbuf[ii]*(0.5 - 0.5*v)*cr;
+    im += sigbuf[ii]*(0.5 - 0.5*v)*ci;
     nx = cr*cw + ci*sw; ci = ci*cw - cr*sw; cr = nx;
     nx = v*hc - tt*hs; tt = tt*hc + v*hs; v = nx;
     ii += 1;
@@ -271,134 +321,258 @@ function bin_amp(f, n) local(om, cw, sw, cr, ci, hw, hc, hs, tt, re, im, ii, v, 
   sqrt(re*re + im*im);
 );
 
-// one look at the newest sound
-function analyse()
-  local(ss, ii, v, vp, hdb, onset, wa, base, rms, db, re, im, mm, a1, a2, lo, hi, nk, best, bi, top, ti, tv,
-        jj, pp, bv, bj, per, lim, k, cc, sp, j0, j1, jb, p2, f, g, ratio, fl, odd, even, keep)
+// McLeod's pick on a window (buf, wa samples, energy ss): the normalised square difference into NSDB, its key
+// maxima into KEYI/KEYV (m_nk of them), the highest (m_top), and the first nearly as high (lag m_ti, value m_tv)
+function mpm(buf, wa, ss) local(ii, re, im, mm, a1, a2, v, vp, best, bi, jj)
 (
-  ana_count += 1;
-  // a new pluck: the newest hop is much louder than the one before it
-  ss = 0; ii = wpos - HOP;
-  loop(HOP, v = RINGB[ii & RMASK]; ss += v*v; ii += 1;);
-  hdb = 10*log10(ss/HOP + 0.00000000000000000001);
-  onset = hdb - prev_hdb > 6 && hdb > -70;
-  prev_hdb = hdb;
-  hop_db = hdb;
-  onset ? ( onset_pos = wpos - HOP; disp = 0; );
+  // autocorrelation by FFT: |FFT(a, zero-padded to 2W)|^2, back again
+  ii = 0;
+  loop(WIN, FFTB[2*ii] = buf[ii]; FFTB[2*ii + 1] = 0; ii += 1;);
+  memset(FFTB + 2*WIN, 0, 2*WIN);
+  fft(FFTB, 2*WIN);
+  ii = 0;
+  loop(2*WIN, re = FFTB[2*ii]; im = FFTB[2*ii + 1]; FFTB[2*ii] = re*re + im*im; FFTB[2*ii + 1] = 0; ii += 1;);
+  ifft(FFTB, 2*WIN);
+  // normalised square difference: 2 r(t) / m(t), m(t) = sum over the overlap of a[j]^2 + a[j+t]^2
+  mm = 2*ss;
+  NSDB[0] = mm > 0.000000000001 ? 2*(FFTB[0]/(2*WIN))/mm : 0;
+  ii = 1;
+  loop(WIN - 1,
+    a1 = buf[ii - 1]; a2 = ii <= wa ? buf[wa - ii] : 0;
+    mm -= a1*a1 + a2*a2;
+    NSDB[ii] = mm > 0.000000000001 ? 2*(FFTB[2*ii]/(2*WIN))/mm : 0;
+    ii += 1;
+  );
+  // key maxima: after the first downward zero crossing, the highest point of each positive stretch
+  m_nk = 0;
+  ii = 1;
+  while (ii < m_hi && NSDB[ii] > 0) ( ii += 1; );
+  best = -1; bi = -1;
+  while (ii < m_hi) (
+    v = NSDB[ii]; vp = NSDB[ii - 1];
+    (v > 0 && vp <= 0) ? ( best = -1; bi = -1; );
+    (v > 0 && v > best) ? ( best = v; bi = ii; );
+    (v <= 0 && vp > 0 && bi >= 0) ? ( KEYI[m_nk] = bi; KEYV[m_nk] = best; m_nk += 1; bi = -1; );
+    ii += 1;
+  );
+  bi >= 0 ? ( KEYI[m_nk] = bi; KEYV[m_nk] = best; m_nk += 1; );
+  // (all of them, including ones too short for the range: a note above the range then shows nothing,
+  // rather than an octave below it)
+  m_top = -1; jj = 0;
+  loop(m_nk, (KEYV[jj] > m_top) ? (m_top = KEYV[jj]); jj += 1;);
+  m_ti = -1; m_tv = 0; jj = 0;
+  while (m_ti < 0 && jj < m_nk) (
+    (KEYV[jj] >= KTH*m_top) ? ( m_ti = KEYI[jj]; m_tv = KEYV[jj]; );
+    jj += 1;
+  );
+);
 
-  // only the sound since the latest pluck (the whole window once it is that long)
-  wa = min(WIN, wpos - onset_pos);
-  base = wpos - wa;
-  ss = 0; ii = 0;
-  loop(wa, v = RINGB[(base + ii) & RMASK]; ABUF[ii] = v; ss += v*v; ii += 1;);
-  memset(ABUF + wa, 0, WIN - wa);
-  rms = sqrt(ss/wa + 0.00000000000000000001);
-  db = 20*log10(rms + 0.00000000000000000001);
+// Takes a note out of the window: y[n] = x[n] - x[n - per] removes all of that note's partials, and anything
+// else keeps its own period. y goes in YBUF (energy c_ys). Also the energy of x and of y from one period
+// after the end of the hop the latest pluck was heard in (c_xst, c_yst, over c_nst samples): before that, y
+// still holds the jump from the sound before the pluck to the sound after it, even for the same note.
+function comb_make(per, wa, base) local(ip, u, c0, c1, c2, c3, s0, ii, q, v)
+(
+  // the delayed copy by 4-point interpolation (x[n - per] = x at (n - ip - 1) + u)
+  ip = floor(per); u = 1 - (per - ip);
+  c0 = -u*(u - 1)*(u - 2)/6; c1 = (u + 1)*(u - 1)*(u - 2)/2; c2 = -(u + 1)*u*(u - 2)/2; c3 = (u + 1)*u*(u - 1)/6;
+  s0 = max(0, onset_pos + HOP + ip + 1 - base);
+  c_ys = 0; c_xst = 0; c_yst = 0; c_nst = max(0, wa - s0);
+  ii = 0;
+  loop(wa,
+    q = base + ii - ip - 1;
+    v = ABUF[ii] - (c0*RINGB[(q - 1) & RMASK] + c1*RINGB[q & RMASK] + c2*RINGB[(q + 1) & RMASK] + c3*RINGB[(q + 2) & RMASK]);
+    YBUF[ii] = v; c_ys += v*v;
+    ii >= s0 ? ( c_yst += v*v; c_xst += ABUF[ii]*ABUF[ii]; );
+    ii += 1;
+  );
+  memset(YBUF + wa, 0, WIN - wa);
+);
 
-  db < -70 ? (
-    show(0);
-  ) : (
-    // autocorrelation by FFT: |FFT(a, zero-padded to 2W)|^2, back again
-    ii = 0;
-    loop(WIN, FFTB[2*ii] = ABUF[ii]; FFTB[2*ii + 1] = 0; ii += 1;);
-    memset(FFTB + 2*WIN, 0, 2*WIN);
-    fft(FFTB, 2*WIN);
-    ii = 0;
-    loop(2*WIN, re = FFTB[2*ii]; im = FFTB[2*ii + 1]; FFTB[2*ii] = re*re + im*im; FFTB[2*ii + 1] = 0; ii += 1;);
-    ifft(FFTB, 2*WIN);
-    // normalised square difference: 2 r(t) / m(t), m(t) = sum of a[j]^2 + a[j+t]^2
-    mm = 2*ss;
-    NSDB[0] = mm > 0.000000000001 ? 2*(FFTB[0]/(2*WIN))/mm : 0;
-    ii = 1;
-    loop(WIN - 1,
-      a1 = ABUF[ii - 1]; a2 = ABUF[WIN - ii];
-      mm -= a1*a1 + a2*a2;
-      NSDB[ii] = mm > 0.000000000001 ? 2*(FFTB[2*ii]/(2*WIN))/mm : 0;
-      ii += 1;
+// Reads YBUF in place of the plain window (whose reading is in NSDB, KEYI/KEYV and m_*) when it has a clear
+// pitch that is another note: more than 150 cents from the plain reading, and from the note taken out (fold)
+// and its octaves (what is left of the same string retuned a little, or of a note an octave from it, is not a
+// new note). Returns 1 then (sigbuf = YBUF); else puts the plain reading back and returns 0.
+function comb_read(wa, fold) local(pti, ptv, ptop, pnk, oc, ok)
+(
+  pti = m_ti; ptv = m_tv; ptop = m_top; pnk = m_nk;
+  memcpy(NSDB2, NSDB, WIN); memcpy(KEYI2, KEYI, pnk); memcpy(KEYV2, KEYV, pnk);
+  ok = 0;
+  c_ys > 0 ? (
+    mpm(YBUF, wa, c_ys);
+    ok = m_top > 0 && m_tv >= 0.8 && m_ti >= a_lo;
+    ok ? (
+      oc = 1200*log(wrate/m_ti/fold)/log(2);
+      oc -= 1200*floor(oc/1200 + 0.5);
+      ok = abs(oc) > 150 && (ptop <= 0 || ptv < 0.5 || pti < a_lo || abs(1200*log(m_ti/pti)/log(2)) > 150);
     );
+  );
+  ok ? ( sigbuf = YBUF; ) : (
+    memcpy(NSDB, NSDB2, WIN); memcpy(KEYI, KEYI2, pnk); memcpy(KEYV, KEYV2, pnk);
+    m_ti = pti; m_tv = ptv; m_top = ptop; m_nk = pnk;
+    sigbuf = ABUF;
+  );
+  ok;
+);
 
-    // key maxima: after the first downward zero crossing, the highest point of each positive stretch
-    lo = max(2, floor(wrate/FMAX));
-    hi = min(floor(wrate/FMIN) + 2, floor(wa/2));
-    nk = 0;
-    ii = 1;
-    while (ii < hi && NSDB[ii] > 0) ( ii += 1; );
-    best = -1; bi = -1;
-    while (ii < hi) (
-      v = NSDB[ii]; vp = NSDB[ii - 1];
-      (v > 0 && vp <= 0) ? ( best = -1; bi = -1; );
-      (v > 0 && v > best) ? ( best = v; bi = ii; );
-      (v <= 0 && vp > 0 && bi >= 0) ? ( KEYI[nk] = bi; KEYV[nk] = best; nk += 1; bi = -1; );
-      ii += 1;
+// One look at the newest sound, in steps (a_st: the next step, 0 = none), run a few dozen samples apart so
+// that the work is spread over several audio blocks (all at once, it could make a small audio buffer crackle).
+function ana_done() ( a_st = 0; ana_count += 1; );
+
+function ana_step()
+  local(ss, sh, hhi, ii, v, vp, hdb, rms, db, jj, bv, bj, per, lim, k, cc, sp, j0, j1, jb, p2, ratio, fl, odd,
+        even, keep, g)
+(
+  a_st == 1 ? (
+    a_wpos = wpos;
+    // a new pluck: the newest hop is much louder than the one before it, or its highs are (a string plucked
+    // again while it still rings is hardly louder, but the pick brings back the high partials, which die away
+    // much sooner than the low ones: 4 to 16 dB more in the tests, against at most 1.6 dB while a note rings).
+    // It must also be clearly above all three hops before it: two strings ringing together beat (as fast as 10
+    // times a second for two low ones a fourth apart), and coming out of a dip, one hop can be 6 dB louder than
+    // the last, but no louder than the ones before the dip. (A pluck can fall across two hops: 3 dB more highs
+    // than all three before it in the tests, at the least.)
+    ss = 0; sh = 0; ii = a_wpos - HOP; vp = RINGB[(ii - 1) & RMASK];
+    loop(HOP, v = RINGB[ii & RMASK]; ss += v*v; sh += (v - vp)*(v - vp); vp = v; ii += 1;);
+    hdb = 10*log10(ss/HOP + 0.00000000000000000001);
+    hhi = 10*log10(sh/HOP + 0.00000000000000000001);
+    a_onset = ((hdb - prev_hdb > 6 && hdb - max(prev_hdb, max(prev_hdb2, prev_hdb3)) > 3) ||
+               (hhi - prev_hhi > 3.5 && hhi - max(prev_hhi, max(prev_hhi2, prev_hhi3)) > 2)) && hdb > -70;
+    a_onset ? (
+      // the note shown until now may still be ringing (the next string plucked without stopping the last
+      // one) (a pluck can be heard in two hops in a row: the second one keeps what the first one found)
+      a_wpos - onset_pos >= 0.25*wrate ? ( oldper = disp > 0 ? wrate/disp : 0; );
+      // (the hop it was heard in also holds the end of whatever sounded before, unless that was 30 dB quieter)
+      onset_pos = a_wpos - HOP;
+      clean_pos = hdb - max(prev_hdb, max(prev_hdb2, prev_hdb3)) > 30 ? onset_pos : a_wpos;
+      cur = 0; nrough = 0;
     );
-    bi >= 0 ? ( KEYI[nk] = bi; KEYV[nk] = best; nk += 1; );
+    prev_hdb3 = prev_hdb2; prev_hdb2 = prev_hdb; prev_hdb = hdb;
+    prev_hhi3 = prev_hhi2; prev_hhi2 = prev_hhi; prev_hhi = hhi;
+    hop_db = hdb;
+    hop_pk = pk; pk = 0;
 
-    top = -1; jj = 0;
-    loop(nk, (KEYI[jj] >= lo && KEYV[jj] > top) ? (top = KEYV[jj]); jj += 1;);
-    top <= 0 ? (
-      show(0);
+    // only the sound since the latest pluck (the whole window once it is that long)
+    a_wa = min(WIN, a_wpos - onset_pos);
+    a_base = a_wpos - a_wa;
+    ss = 0; ii = 0;
+    loop(a_wa, v = RINGB[(a_base + ii) & RMASK]; ABUF[ii] = v; ss += v*v; ii += 1;);
+    memset(ABUF + a_wa, 0, WIN - a_wa);
+    a_ss = ss;
+    rms = sqrt(ss/a_wa + 0.00000000000000000001);
+    db = 20*log10(rms + 0.00000000000000000001);
+    db < -70 ? (
+      show(0, 0);
+      ana_done();
     ) : (
-      // the first key maximum that is nearly as high as the highest
-      ti = -1; tv = 0; jj = 0;
-      while (ti < 0 && jj < nk) (
-        (KEYI[jj] >= lo && KEYV[jj] >= KTH*top) ? ( ti = KEYI[jj]; tv = KEYV[jj]; );
-        jj += 1;
-      );
-      // the note being played does not jump an octave (or more) while it still sounds
-      (disp > 0 && !onset) ? (
-        pp = wrate/disp;
-        (ti > 1.6*pp || ti < pp/1.6) ? (
-          bv = -1; bj = -1; jj = 0;
-          loop(nk,
-            (KEYI[jj] >= lo && abs(KEYI[jj] - pp) <= 0.04*pp && KEYV[jj] >= 0.6 && KEYV[jj] > bv) ? (
-              bv = KEYV[jj]; bj = KEYI[jj];
-            );
-            jj += 1;
-          );
-          bv > 0 ? (
-            // an octave apart (the same note fretted at the 12th fret, say): if the lower of the two has
-            // no odd partials, it is not sounding, and the higher one is the note
-            keep = 1;
-            ratio = ti/bj;
-            (abs(ratio - 0.5) < 0.04 || abs(ratio - 2) < 0.08) ? (
-              fl = wrate/max(ti, bj);
-              odd = bin_amp(fl, wa) + bin_amp(3*fl, wa);
-              even = bin_amp(2*fl, wa);
-              keep = bj > ti ? odd >= 0.15*even : odd < 0.15*even;
-            );
-            keep ? ( ti = bj; tv = bv; );
-          );
+      m_hi = min(floor(wrate/FMIN) + 2, floor(a_wa/2));
+      a_lo = max(2, floor(wrate/FMAX));
+      sigbuf = ABUF;
+      a_comb = 0;
+      oldper > 0 ? comb_make(oldper, a_wa, a_base);
+      a_st = 2;
+    );
+  ) : a_st == 2 ? (
+    mpm(ABUF, a_wa, a_ss);
+    // The string that rang before the latest pluck, if it still rings, shares partials with the new one, and
+    // the two together repeat only at a long common period (A2 and D3 together repeat at D1). So it is taken
+    // out and what is left is read, when that is a clear, different note. Tried when, a period after the
+    // pluck, there is more than the old note's own (retuned a little) leftovers; or, before that, when the
+    // plain reading is twice the old note's period or more. (The same string plucked again, or a note an
+    // octave or more above the ringing one, which the comb takes out too, is read plainly.)
+    a_st = (oldper > 0 && (c_nst >= 256 ? c_yst >= 0.04*c_xst : m_top > 0 && m_ti >= 1.9*oldper)) ? 3 : 4;
+  ) : a_st == 3 ? (
+    a_comb = comb_read(a_wa, wrate/oldper);
+    a_st = 4;
+  ) : a_st == 4 ? (
+    a_top = m_top; a_ti = m_ti; a_tv = m_tv;
+    a_top <= 0 ? (
+      show(0, 0);
+      ana_done();
+    ) : (
+      a_st = 6;
+      (disp > 0 && cur && !a_onset) ? (
+        // A pluck soft enough not to be heard as one (the next string, while the one shown rings louder):
+        // the two repeat together at a period several times the one shown. Take the one shown out, as above.
+        a_pp = wrate/disp;
+        (!a_comb && a_ti > 2.5*a_pp) ? (
+          comb_make(a_pp, a_wa, a_base);
+          c_yst >= 0.04*c_xst ? ( a_st = 5; );
         );
-      );
-      tv < 0.5 ? (
-        // no clear pitch in this sound
-        show(0);
-      ) : (
-        per = interp(ti);
-        // a later repeat of the period, for precision
-        lim = floor(wa*2/3);
-        k = floor(lim/per);
-        while (k >= 2) (
-          cc = k*per;
-          sp = max(2, floor(per/3));
-          j0 = max(2, floor(cc - sp));
-          j1 = min(lim, floor(cc + sp));
-          jb = j0; jj = j0 + 1;
-          while (jj <= j1) ( NSDB[jj] > NSDB[jb] ? (jb = jj); jj += 1; );
-          (NSDB[jb] >= 0.85*tv && NSDB[jb] >= NSDB[jb - 1] && NSDB[jb] >= NSDB[jb + 1]) ? (
-            p2 = interp(jb)/k;
-            abs(p2 - per) < 0.02*per ? (per = p2);
-            k = 0;
-          ) : (
-            k -= 1;
-          );
-        );
-        f = wrate/per;
-        g = phase_freq(f);
-        g > 0 ? (f = g);
-        show(f);
       );
     );
+  ) : a_st == 5 ? (
+    comb_read(a_wa, disp) ? (
+      a_comb = 1; oldper = a_pp; cur = 0; nrough = 0;
+      a_top = m_top; a_ti = m_ti; a_tv = m_tv;
+    );
+    a_st = 6;
+  ) : a_st == 6 ? (
+    // the note being played does not jump an octave (or more) while it still sounds
+    (disp > 0 && cur && !a_onset) ? (
+      a_pp = wrate/disp;
+      (a_ti > 1.6*a_pp || a_ti < a_pp/1.6) ? (
+        bv = -1; bj = -1; jj = 0;
+        loop(m_nk,
+          (KEYI[jj] >= a_lo && abs(KEYI[jj] - a_pp) <= 0.04*a_pp && KEYV[jj] >= 0.6 && KEYV[jj] > bv) ? (
+            bv = KEYV[jj]; bj = KEYI[jj];
+          );
+          jj += 1;
+        );
+        bv > 0 ? (
+          // an octave apart (the same note fretted at the 12th fret, say): if the lower of the two has no odd
+          // partials, it is not sounding, and the higher one is the note. Going up needs the odd partials
+          // all but gone: as a string fades, its first partial can fade well before its second (down to 4%
+          // of it in the recordings tested), and that is still the same note.
+          keep = 1;
+          ratio = a_ti/bj;
+          (abs(ratio - 0.5) < 0.04 || abs(ratio - 2) < 0.08) ? (
+            fl = wrate/max(a_ti, bj);
+            odd = bin_amp(fl, a_wa) + bin_amp(3*fl, a_wa);
+            even = bin_amp(2*fl, a_wa);
+            keep = bj > a_ti ? odd >= 0.02*even : odd < 0.15*even;
+          );
+          keep ? ( a_ti = bj; a_tv = bv; );
+        );
+      );
+    );
+    // no clear pitch in this sound, or one above the range; or just after a pluck, when the window is too
+    // short to hold two periods of a note an octave below (a low string's second partial would read as its note)
+    (a_tv < 0.5 || a_ti < a_lo || (2*a_ti > m_hi && 2*a_ti <= wrate/FMIN)) ? (
+      show(0, 0);
+      ana_done();
+    ) : (
+      per = interp(a_ti);
+      // a later repeat of the period, for precision
+      lim = floor(a_wa*2/3);
+      k = floor(lim/per);
+      while (k >= 2) (
+        cc = k*per;
+        sp = max(2, floor(per/3));
+        j0 = max(2, floor(cc - sp));
+        j1 = min(lim, floor(cc + sp));
+        jb = j0; jj = j0 + 1;
+        while (jj <= j1) ( NSDB[jj] > NSDB[jb] ? (jb = jj); jj += 1; );
+        (NSDB[jb] >= 0.85*a_tv && NSDB[jb] >= NSDB[jb - 1] && NSDB[jb] >= NSDB[jb + 1]) ? (
+          p2 = interp(jb)/k;
+          abs(p2 - per) < 0.02*per ? (per = p2);
+          k = 0;
+        ) : (
+          k -= 1;
+        );
+      );
+      a_f = wrate/per;
+      pf_begin(a_f) ? ( a_st = 7; ) : ( show(a_f, 0); ana_done(); );
+    );
+  ) : a_st == 7 ? (
+    pf_step();
+    !pf_left ? (
+      g = pf_end();
+      g > 0 ? show(g, 1) : show(a_f, 0);
+      ana_done();
+    );
+  ) : (
+    a_st = 0;
   );
 );
 
@@ -413,8 +587,9 @@ function g_load(t) local(b, i)
   loop(g_nstr, STRN[i] = b[1 + i]; i += 1;);
 );
 
-// the nearest string; with a string locked, that string (a reading an octave off, as can happen with a
-// harmonic, counts as that string; a string that is a few semitones out shows how far, so you know which way)
+// the nearest string; with a string locked, that string (a reading an octave or more above it, as from a
+// harmonic at the 12th fret, counts as that string; one below it is shown as it is, however far, so a slack
+// string always says tune up; a string that is a few semitones out shows how far, so you know which way)
 function g_match(f) local(i, ft, c, bc, bi)
 (
   bi = -1; bc = 100000;
@@ -430,7 +605,6 @@ function g_match(f) local(i, ft, c, bc, bi)
     ft = g_a4*2^((STRN[bi] - 69)/12);
     bc = 1200*log(f/ft)/log(2);
     while (bc > 900) ( bc -= 1200; );
-    while (bc < -900) ( bc += 1200; );
   );
   g_si = bi;
   g_c = bc;
@@ -473,11 +647,15 @@ mute = slider3 >= 0.5;
 inmode = floor(slider4 + 0.5);
 
 @block
+abs(srate - rate_now) > 0.5 ? rate_setup();
 mute = slider3 >= 0.5;
 inmode = floor(slider4 + 0.5);
 
 @sample
 x = inmode == 1 ? spl0 : inmode == 2 ? spl1 : 0.5*(spl0 + spl1);
+// the input's peak, for the level bar
+pv = inmode == 1 ? abs(spl0) : inmode == 2 ? abs(spl1) : max(abs(spl0), abs(spl1));
+pv > pk ? ( pk = pv; );
 // DC blocker, then the low-pass
 y = x - hx + hpR*hy;
 hx = x; hy = y;
@@ -490,9 +668,15 @@ dcount >= dec ? (
   wpos += 1;
   since += 1;
   // keep the counters small (the ring position is unchanged: 2^30 is a multiple of its length)
-  wpos >= 1074790400 ? ( wpos -= 1073741824; onset_pos -= 1073741824; );
-  (since >= HOP && wpos >= WIN) ? ( since = 0; analyse(); );
+  wpos >= 1074790400 ? ( wpos -= 1073741824; onset_pos -= 1073741824; clean_pos -= 1073741824; );
+  (since >= HOP && wpos >= WIN) ? (
+    since = 0;
+    // (the last look not finished yet: finish it first)
+    while (a_st > 0) ( ana_step(); );
+    a_st = 1; ana_step(); a_wait = STEPGAP;
+  );
 );
+a_st > 0 ? ( a_wait -= 1; a_wait <= 0 ? ( ana_step(); a_wait = STEPGAP; ); );
 mute ? ( spl0 = 0; spl1 = 0; );
 
 @gfx 720 430
@@ -521,7 +705,8 @@ g_tun = floor(slider1 + 0.5);
 g_tun != g_tun_loaded ? ( g_load(g_tun); g_tun_loaded = g_tun; g_pin = -1; );
 g_a4 = slider2;
 g_win = slider5;
-g_flats = slider6 >= 0.5 || g_tun == 3 || g_tun == 13;
+g_nm = floor(slider6 + 0.5);
+g_flats = g_nm == 2 || (g_nm == 0 && (g_tun == 3 || g_tun == 13));
 
 // is sound arriving?
 ana_count != g_ana_seen ? ( g_ana_seen = ana_count; g_audio_t = g_now; );
@@ -551,7 +736,7 @@ g_button(g_bx, g_by, g_bw, g_bh, #g_s, 0) ? (
   );
   gfx_x = g_bx; gfx_y = g_by + g_bh;
   g_r = gfx_showmenu(#g_menu);
-  g_r > 0 ? ( slider1 = g_r - 1; sliderchange(slider1); slider_automate(slider1); );
+  g_r > 0 ? ( slider1 = g_r - 1; sliderchange(slider1); slider_automate(slider1); slider_automate(slider1, 1); );
   g_click = 0;
 );
 g_dropmark(g_bx + g_bw - 16*g_u, g_by + g_bh/2, 5*g_u);
@@ -560,14 +745,19 @@ g_dropmark(g_bx + g_bw - 16*g_u, g_by + g_bh/2, 5*g_u);
 g_bx = g_ox + 314*g_u; g_bw = 150*g_u;
 sprintf(#g_s, "A4 = %.1f Hz", g_a4);
 g_hot = mouse_x >= g_bx && mouse_x < g_bx + g_bw && mouse_y >= g_by && mouse_y < g_by + g_bh;
-(g_hot && mouse_wheel != 0) ? (
-  g_step = (mouse_cap & 4) || (mouse_cap & 8) ? 0.1 : 1;
-  slider2 = min(466, max(415, floor((g_a4 + g_step*sign(mouse_wheel))*10 + 0.5)/10));
-  sliderchange(slider2); slider_automate(slider2);
+// the wheel: one step per notch (REAPER counts 120 a notch; a touchpad sends smaller amounts, so they add up)
+g_hot ? ( g_wacc += mouse_wheel; ) : ( g_wacc = 0; );
+mouse_wheel = 0;
+g_steps = g_wacc >= 0 ? floor(g_wacc/120) : -floor(-g_wacc/120);
+g_steps != 0 ? (
+  g_wacc -= g_steps*120;
+  // (Ctrl, or on a Mac Control or Cmd; or Shift)
+  g_step = (mouse_cap & 4) || (mouse_cap & 8) || (mouse_cap & 32) ? 0.1 : 1;
+  slider2 = min(466, max(415, floor((g_a4 + g_step*g_steps)*10 + 0.5)/10));
+  sliderchange(slider2); slider_automate(slider2); slider_automate(slider2, 1);
   g_a4 = slider2;
   sprintf(#g_s, "A4 = %.1f Hz", g_a4);
 );
-mouse_wheel = 0;
 g_pad = 22*g_u;
 g_button(g_bx, g_by, g_bw, g_bh, #g_s, 0) ? (
   strcpy(#g_menu, "");
@@ -579,13 +769,13 @@ g_button(g_bx, g_by, g_bw, g_bh, #g_s, 0) ? (
     strcat(#g_menu, #g_t);
     g_i += 1;
   );
-  strcat(#g_menu, "|#For a finer step, scroll over the button (Ctrl: 0.1 Hz)");
+  strcat(#g_menu, "|#For a finer step, scroll over the button (Ctrl or Shift: 0.1 Hz)");
   gfx_x = g_bx; gfx_y = g_by + g_bh;
   g_r = gfx_showmenu(#g_menu);
   (g_r > 0 && g_r <= 13) ? (
     g_i = g_r - 1;
     slider2 = g_i == 0 ? 415 : g_i == 1 ? 430 : g_i == 2 ? 432 : g_i == 3 ? 435 : 434 + g_i;
-    sliderchange(slider2); slider_automate(slider2);
+    sliderchange(slider2); slider_automate(slider2); slider_automate(slider2, 1);
   );
   g_click = 0;
 );
@@ -593,9 +783,9 @@ g_dropmark(g_bx + g_bw - 14*g_u, g_by + g_bh/2, 5*g_u);
 
 // output
 g_bx = g_ox + 474*g_u; g_bw = 124*g_u;
-g_button(g_bx, g_by, g_bw, g_bh, mute ? "Output: muted" : "Output: on", mute ? 1 : 0) ? (
+g_button(g_bx, g_by, g_bw, g_bh, slider3 >= 0.5 ? "Output: muted" : "Output: on", slider3 >= 0.5 ? 1 : 0) ? (
   slider3 = slider3 >= 0.5 ? 0 : 1;
-  sliderchange(slider3); slider_automate(slider3);
+  sliderchange(slider3); slider_automate(slider3); slider_automate(slider3, 1);
   mute = slider3 >= 0.5;
 );
 
@@ -610,21 +800,23 @@ g_button(g_bx, g_by, g_bw, g_bh, "Options", 0) ? (
   strcat(#g_menu, "Input: left only|");
   strcat(#g_menu, g_i == 2 ? "!" : "");
   strcat(#g_menu, "Input: right only||");
-  strcat(#g_menu, slider6 < 0.5 ? "!" : "");
+  strcat(#g_menu, g_nm == 0 ? "!" : "");
+  strcat(#g_menu, "Note names: automatic|");
+  strcat(#g_menu, g_nm == 1 ? "!" : "");
   strcat(#g_menu, "Note names: sharps (C#)|");
-  strcat(#g_menu, slider6 >= 0.5 ? "!" : "");
+  strcat(#g_menu, g_nm == 2 ? "!" : "");
   strcat(#g_menu, "Note names: flats (Db)||>In tune within|");
   g_i = floor(slider5 + 0.5);
   strcat(#g_menu, g_i == 1 ? "!" : ""); strcat(#g_menu, "1 cent|");
   strcat(#g_menu, g_i == 2 ? "!" : ""); strcat(#g_menu, "2 cents|");
   strcat(#g_menu, g_i == 3 ? "!" : ""); strcat(#g_menu, "3 cents|");
+  strcat(#g_menu, g_i == 4 ? "!" : ""); strcat(#g_menu, "4 cents|");
   strcat(#g_menu, g_i == 5 ? "<!" : "<"); strcat(#g_menu, "5 cents");
   gfx_x = g_bx; gfx_y = g_by + g_bh;
   g_r = gfx_showmenu(#g_menu);
-  g_r >= 1 && g_r <= 3 ? ( slider4 = g_r - 1; sliderchange(slider4); slider_automate(slider4); );
-  g_r == 4 ? ( slider6 = 0; sliderchange(slider6); slider_automate(slider6); );
-  g_r == 5 ? ( slider6 = 1; sliderchange(slider6); slider_automate(slider6); );
-  g_r >= 6 && g_r <= 9 ? ( slider5 = g_r == 9 ? 5 : g_r - 5; sliderchange(slider5); slider_automate(slider5); );
+  g_r >= 1 && g_r <= 3 ? ( slider4 = g_r - 1; sliderchange(slider4); slider_automate(slider4); slider_automate(slider4, 1); );
+  g_r >= 4 && g_r <= 6 ? ( slider6 = g_r - 4; sliderchange(slider6); slider_automate(slider6); slider_automate(slider6, 1); );
+  g_r >= 7 && g_r <= 11 ? ( slider5 = g_r - 6; sliderchange(slider5); slider_automate(slider5); slider_automate(slider5, 1); );
   g_click = 0;
 );
 g_dropmark(g_bx + g_bw - 14*g_u, g_by + g_bh/2, 5*g_u);
@@ -636,9 +828,16 @@ g_text(g_ox + 12*g_u, g_oy + 52*g_u, "Input", 4, 50*g_u, 16*g_u);
 g_lx = g_ox + 60*g_u; g_lw = 648*g_u; g_ly = g_oy + 57*g_u; g_lh = 6*g_u;
 gfx_set(0.15, 0.16, 0.20);
 gfx_rect(g_lx, g_ly, g_lw, g_lh);
-g_lv = g_flowing ? min(1, max(0, (hop_db + 70)/70)) : 0;
-hop_db > -3 ? gfx_set(1.0, 0.38, 0.32) : gfx_set(0.30, 0.75, 0.42);
+// the input's peak, -60 to 0 dB of full scale. Red for 2 s after it comes within 1 dB of full scale (it may
+// be clipping: turn the gain on the interface down)
+g_lv = g_flowing ? min(1, max(0, (20*log10(hop_pk + 0.0000000001) + 60)/60)) : 0;
+g_flowing && hop_pk >= 0.89 ? ( g_clip_t = g_now; );
+g_now - g_clip_t < 2 ? gfx_set(1.0, 0.38, 0.32) : gfx_set(0.30, 0.75, 0.42);
 gfx_rect(g_lx, g_ly, g_lw*g_lv, g_lh);
+g_now - g_clip_t < 2 ? (
+  gfx_set(1.0, 0.45, 0.38);
+  g_text(g_lx + g_lw - 300*g_u, g_ly + g_lh + 2*g_u, "too loud: turn the gain down", 2, 300*g_u, 16*g_u);
+);
 
 // ---- the reading
 g_f = disp;
