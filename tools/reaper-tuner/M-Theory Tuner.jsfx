@@ -1,0 +1,819 @@
+desc:M-Theory Tuner (guitar and bass)
+tags: analysis tuner guitar bass pitch
+author: M-Theory
+//
+// A tuner for guitar and bass. Put it on the track your instrument comes in on, arm the track, turn input
+// monitoring on, and play one string at a time.
+//
+// How it hears the note:
+//  - the input is cleaned up (no DC, nothing above 4 kHz) and kept at 20-32 kHz
+//  - every 1024 of those samples it compares the last 4096 with themselves shifted (McLeod's normalised square
+//    difference, worked out with an FFT) to find the period, then checks a later repeat of it for precision
+//  - then it reads the first partial's own frequency from how far its phase moves in half a window. A stiff
+//    string's upper partials run sharp, which pulls a period reading sharp (most on a bass); the first partial
+//    is what you tune. If the first partial is weak (a bass through a small speaker) it reads the partials it
+//    can hear and works back to the first one.
+//  - a new pluck starts the reading afresh, so changing strings is quick
+
+slider1:0<0,14,1{Chromatic (any note),Guitar - Standard (E A D G B E),Guitar - Drop D (D A D G B E),Guitar - Half step down (Eb Ab Db Gb Bb Eb),Guitar - Whole step down (D G C F A D),Guitar - Drop C (C G C F A D),Guitar - Open G (D G D G B D),Guitar - Open D (D A D F# A D),Guitar - DADGAD (D A D G A D),Guitar - 7-string (B E A D G B E),Bass - 4-string (E A D G),Bass - 4-string Drop D (D A D G),Bass - 5-string (B E A D G),Bass - Half step down (Eb Ab Db Gb),Bass - 6-string (B E A D G C)}>Tuning
+slider2:440<415,466,0.1>A4 reference (Hz)
+slider3:0<0,1,1{Pass the sound through,Mute while tuning}>Output
+slider4:0<0,2,1{Both channels,Left only,Right only}>-Input channel
+slider5:2<1,5,1>-In-tune window (cents)
+slider6:0<0,1,1{Sharps,Flats}>-Note names
+
+in_pin:left input
+in_pin:right input
+out_pin:left output
+out_pin:right output
+
+options:no_meter
+
+@init
+ext_noinit = 1;
+gfx_ext_retina = 1;
+
+// memory
+FFTB = 0;        // 8192 complex points, 16384 slots (an FFT buffer may not cross a 65536 boundary)
+RINGB = 65536;   // the last 16384 working samples
+RMASK = 16383;
+ABUF = 81920;    // the window being analysed, 4096
+NSDB = 86016;    // normalised square difference, 4096
+HANN1 = 90112;   // Hann window, 4096
+HANN2 = 94208;   // Hann window, 8192
+KEYI = 102400;   // key maxima: lag
+KEYV = 103700;   // key maxima: value
+PARK = 105000;   // partials: number
+PARG = 105010;   // partials: Hz
+PARA = 105020;   // partials: amplitude
+TUNS = 105100;   // the tunings: 8 slots each (string count, then MIDI notes from the lowest string)
+TNAME = 105300;  // the tunings' names (on the button)
+TMENU = 105320;  // the tunings' names (in the menu)
+NNSH = 105340;   // note names with sharps
+NNFL = 105360;   // note names with flats
+STRN = 105400;   // the chosen tuning's strings
+
+WIN = 4096;      // analysis window (working samples)
+HOP = 1024;      // analyse every HOP working samples
+RINGLEN = 16384;
+FMIN = 25;
+FMAX = 1500;
+KTH = 0.93;
+
+// the working rate: every dec-th sample, 20-32 kHz
+dec = max(1, floor(srate/20000));
+wrate = srate/dec;
+
+// DC blocker
+hpR = exp(-2*$pi*10/srate);
+// two low-pass biquads (a 4th-order Butterworth) at 4 kHz, or lower for a low working rate
+lpf = min(4000, 0.4*wrate);
+lw0 = 2*$pi*lpf/srate;
+lcs = cos(lw0);
+lal = sin(lw0)/(2*0.5412);
+la0 = 1 + lal;
+fa_b0 = (1 - lcs)/2/la0; fa_b1 = 2*fa_b0; fa_b2 = fa_b0; fa_a1 = -2*lcs/la0; fa_a2 = (1 - lal)/la0;
+lal = sin(lw0)/(2*1.3066);
+la0 = 1 + lal;
+fb_b0 = (1 - lcs)/2/la0; fb_b1 = 2*fb_b0; fb_b2 = fb_b0; fb_a1 = -2*lcs/la0; fb_a2 = (1 - lal)/la0;
+
+// Hann windows
+hsum1 = 0;
+ii = 0;
+loop(WIN, HANN1[ii] = 0.5 - 0.5*cos(2*$pi*ii/(WIN - 1)); hsum1 += HANN1[ii]; ii += 1;);
+hsum2 = 0;
+ii = 0;
+loop(2*WIN, HANN2[ii] = 0.5 - 0.5*cos(2*$pi*ii/(2*WIN - 1)); hsum2 += HANN2[ii]; ii += 1;);
+
+// state
+hx = 0; hy = 0;
+z1a = 0; z2a = 0; z1b = 0; z2b = 0;
+dcount = 0;
+wpos = 0;          // working samples written
+since = 0;
+onset_pos = 0;     // where the latest pluck started
+prev_hdb = -200;
+hop_db = -200;     // the newest hop's level (shown as the input level)
+disp = 0;          // the reading shown (Hz, smoothed), 0 = none
+lastraw = 0;
+age = 0;
+ana_count = 0;
+memset(RINGB, 0, RINGLEN);
+
+// tunings
+function tdef(t, n, s1, s2, s3, s4, s5, s6, s7, nm, mn) local(b)
+(
+  b = TUNS + t*8;
+  b[0] = n; b[1] = s1; b[2] = s2; b[3] = s3; b[4] = s4; b[5] = s5; b[6] = s6; b[7] = s7;
+  TNAME[t] = nm;
+  TMENU[t] = mn;
+);
+tdef(0, 0, 0, 0, 0, 0, 0, 0, 0, "Chromatic (any note)", "Chromatic (any note)");
+tdef(1, 6, 40, 45, 50, 55, 59, 64, 0, "Guitar: Standard", "Standard   E A D G B E");
+tdef(2, 6, 38, 45, 50, 55, 59, 64, 0, "Guitar: Drop D", "Drop D   D A D G B E");
+tdef(3, 6, 39, 44, 49, 54, 58, 63, 0, "Guitar: Half step down", "Half step down   Eb Ab Db Gb Bb Eb");
+tdef(4, 6, 38, 43, 48, 53, 57, 62, 0, "Guitar: Whole step down", "Whole step down   D G C F A D");
+tdef(5, 6, 36, 43, 48, 53, 57, 62, 0, "Guitar: Drop C", "Drop C   C G C F A D");
+tdef(6, 6, 38, 43, 50, 55, 59, 62, 0, "Guitar: Open G", "Open G   D G D G B D");
+tdef(7, 6, 38, 45, 50, 54, 57, 62, 0, "Guitar: Open D", "Open D   D A D F# A D");
+tdef(8, 6, 38, 45, 50, 55, 57, 62, 0, "Guitar: DADGAD", "DADGAD   D A D G A D");
+tdef(9, 7, 35, 40, 45, 50, 55, 59, 64, "Guitar: 7-string", "7-string   B E A D G B E");
+tdef(10, 4, 28, 33, 38, 43, 0, 0, 0, "Bass: 4-string", "4-string   E A D G");
+tdef(11, 4, 26, 33, 38, 43, 0, 0, 0, "Bass: 4-string Drop D", "4-string Drop D   D A D G");
+tdef(12, 5, 23, 28, 33, 38, 43, 0, 0, "Bass: 5-string", "5-string   B E A D G");
+tdef(13, 4, 27, 32, 37, 42, 0, 0, 0, "Bass: Half step down", "4-string half step down   Eb Ab Db Gb");
+tdef(14, 6, 23, 28, 33, 38, 43, 48, 0, "Bass: 6-string", "6-string   B E A D G C");
+
+NNSH[0] = "C"; NNSH[1] = "C#"; NNSH[2] = "D"; NNSH[3] = "D#"; NNSH[4] = "E"; NNSH[5] = "F";
+NNSH[6] = "F#"; NNSH[7] = "G"; NNSH[8] = "G#"; NNSH[9] = "A"; NNSH[10] = "A#"; NNSH[11] = "B";
+NNFL[0] = "C"; NNFL[1] = "Db"; NNFL[2] = "D"; NNFL[3] = "Eb"; NNFL[4] = "E"; NNFL[5] = "F";
+NNFL[6] = "Gb"; NNFL[7] = "G"; NNFL[8] = "Ab"; NNFL[9] = "A"; NNFL[10] = "Bb"; NNFL[11] = "B";
+
+g_tun_loaded = -1;
+g_pin = -1;
+g_audio_t = -1000;
+g_sound_t = -1000;
+
+// ---------------------------------------------------------------------------------------------------------
+// the pitch detector (audio thread only)
+
+// the peak between lag j-1 and j+1 (a parabola through the three points)
+function interp(j) local(y0, y1, y2, dd)
+(
+  y0 = NSDB[j - 1]; y1 = NSDB[j]; y2 = NSDB[j + 1];
+  dd = y0 - 2*y1 + y2;
+  abs(dd) > 0.000000000001 ? j + 0.5*(y0 - y2)/dd : j;
+);
+
+// what is shown: eased towards a steady reading; a jump of a semitone or more waits for a second reading
+// that agrees; blank after 0.6 s with nothing
+function show(f) local(cc)
+(
+  f > 0 ? (
+    disp <= 0 ? (
+      disp = f;
+    ) : (
+      cc = 1200*log(f/disp)/log(2);
+      abs(cc) < 50 ? (
+        disp *= 2^(0.25*cc/1200);
+      ) : (
+        (lastraw > 0 && abs(1200*log(f/lastraw)/log(2)) < 30) ? (disp = f);
+      );
+    );
+    lastraw = f;
+    age = 0;
+  ) : (
+    age += 1;
+    age*HOP/wrate > 0.6 ? (disp = 0);
+  );
+);
+
+// the first partial's frequency, from its phase now and half a window ago. Under 70 Hz the window is twice
+// as long once there is enough of the note (to tell it from mains hum next to it). If the first partial is
+// weak, the partials that are there are fitted to a stiff string (partial k at k*f*(1 + b*k^2), near enough)
+// and the first partial is read off the fit. 0 if it cannot tell.
+function phase_freq(f)
+  local(res, have, len, hw, hs, span, nb, ob, ss, nn, x0, x1, hh, rms, kmax, k, done, np, om, cw, sw,
+        cr, ci, tt, c1r, c1i, c0r, c0i, a1, a0, amp, ok, dph, g, jj, ws, swt, mx, my, vxx, vxy, xk, yk, bb)
+(
+  res = 0;
+  have = wpos - onset_pos;
+  len = WIN; hw = HANN1; hs = hsum1;
+  (f < 70 && have >= 3*WIN) ? ( len = 2*WIN; hw = HANN2; hs = hsum2; );
+  span = len/2;
+  have >= len + span ? (
+    nb = wpos - len;
+    ob = wpos - len - span;
+    ss = 0; nn = 0;
+    loop(len, x0 = RINGB[(nb + nn) & RMASK]; ss += x0*x0; nn += 1;);
+    rms = sqrt(ss/len + 0.00000000000000000001);
+    kmax = max(1, min(6, floor(1500/f)));
+    np = 0; done = 0; k = 1;
+    while (k <= kmax && !done) (
+      om = 2*$pi*k*f/wrate;
+      cw = cos(om); sw = sin(om);
+      cr = 1; ci = 0;
+      c1r = 0; c1i = 0; c0r = 0; c0i = 0;
+      nn = 0;
+      loop(len,
+        hh = hw[nn];
+        x1 = RINGB[(nb + nn) & RMASK]*hh;
+        x0 = RINGB[(ob + nn) & RMASK]*hh;
+        c1r += x1*cr; c1i += x1*ci;
+        c0r += x0*cr; c0i += x0*ci;
+        tt = cr*cw + ci*sw;
+        ci = ci*cw - cr*sw;
+        cr = tt;
+        nn += 1;
+      );
+      a1 = sqrt(c1r*c1r + c1i*c1i);
+      a0 = sqrt(c0r*c0r + c0i*c0i);
+      amp = 2*a1/hs;
+      ok = a0 >= 0.25*a1 && amp >= 0.02*rms;
+      ok ? (
+        dph = atan2(c1i, c1r) - atan2(c0i, c0r) - om*span;
+        dph += $pi;
+        dph -= 2*$pi*floor(dph/(2*$pi));
+        dph -= $pi;
+        g = (om + dph/span)*wrate/(2*$pi);
+        ok = abs(1200*log(g/(k*f))/log(2)) <= 30;
+      );
+      (k == 1 && ok && amp >= 0.35*rms) ? (
+        // a strong first partial: its own frequency
+        res = abs(1200*log(g/f)/log(2)) <= 20 ? g : 0;
+        done = 1;
+      ) : (
+        ok ? ( PARK[np] = k; PARG[np] = g; PARA[np] = amp; np += 1; );
+      );
+      k += 1;
+    );
+    (!done && np >= 2) ? (
+      // a weak first partial: fit g_k/k = a + b*k^2 (weighted by level) and read k = 1 off the fit
+      swt = 0; mx = 0; my = 0; jj = 0;
+      loop(np,
+        ws = PARA[jj]*PARA[jj];
+        swt += ws; mx += ws*PARK[jj]*PARK[jj]; my += ws*PARG[jj]/PARK[jj];
+        jj += 1;
+      );
+      mx /= swt; my /= swt;
+      vxx = 0; vxy = 0; jj = 0;
+      loop(np,
+        ws = PARA[jj]*PARA[jj];
+        xk = PARK[jj]*PARK[jj];
+        yk = PARG[jj]/PARK[jj];
+        vxx += ws*(xk - mx)*(xk - mx);
+        vxy += ws*(xk - mx)*(yk - my);
+        jj += 1;
+      );
+      bb = vxx > 0 ? vxy/vxx : 0;
+      g = my + bb*(1 - mx);
+      res = abs(1200*log(g/f)/log(2)) <= 20 ? g : 0;
+    );
+  );
+  res;
+);
+
+// the level of one frequency in the window being analysed (Hann-windowed)
+function bin_amp(f, n) local(om, cw, sw, cr, ci, hw, hc, hs, tt, re, im, ii, v, nx)
+(
+  om = 2*$pi*f/wrate; cw = cos(om); sw = sin(om);
+  hw = 2*$pi/(n - 1); hc = cos(hw); hs = sin(hw);
+  cr = 1; ci = 0;    // the frequency's rotation
+  v = 1; tt = 0;     // the window's rotation (cos, sin)
+  re = 0; im = 0; ii = 0;
+  loop(n,
+    re += ABUF[ii]*(0.5 - 0.5*v)*cr;
+    im += ABUF[ii]*(0.5 - 0.5*v)*ci;
+    nx = cr*cw + ci*sw; ci = ci*cw - cr*sw; cr = nx;
+    nx = v*hc - tt*hs; tt = tt*hc + v*hs; v = nx;
+    ii += 1;
+  );
+  sqrt(re*re + im*im);
+);
+
+// one look at the newest sound
+function analyse()
+  local(ss, ii, v, vp, hdb, onset, wa, base, rms, db, re, im, mm, a1, a2, lo, hi, nk, best, bi, top, ti, tv,
+        jj, pp, bv, bj, per, lim, k, cc, sp, j0, j1, jb, p2, f, g, ratio, fl, odd, even, keep)
+(
+  ana_count += 1;
+  // a new pluck: the newest hop is much louder than the one before it
+  ss = 0; ii = wpos - HOP;
+  loop(HOP, v = RINGB[ii & RMASK]; ss += v*v; ii += 1;);
+  hdb = 10*log10(ss/HOP + 0.00000000000000000001);
+  onset = hdb - prev_hdb > 6 && hdb > -70;
+  prev_hdb = hdb;
+  hop_db = hdb;
+  onset ? ( onset_pos = wpos - HOP; disp = 0; );
+
+  // only the sound since the latest pluck (the whole window once it is that long)
+  wa = min(WIN, wpos - onset_pos);
+  base = wpos - wa;
+  ss = 0; ii = 0;
+  loop(wa, v = RINGB[(base + ii) & RMASK]; ABUF[ii] = v; ss += v*v; ii += 1;);
+  memset(ABUF + wa, 0, WIN - wa);
+  rms = sqrt(ss/wa + 0.00000000000000000001);
+  db = 20*log10(rms + 0.00000000000000000001);
+
+  db < -70 ? (
+    show(0);
+  ) : (
+    // autocorrelation by FFT: |FFT(a, zero-padded to 2W)|^2, back again
+    ii = 0;
+    loop(WIN, FFTB[2*ii] = ABUF[ii]; FFTB[2*ii + 1] = 0; ii += 1;);
+    memset(FFTB + 2*WIN, 0, 2*WIN);
+    fft(FFTB, 2*WIN);
+    ii = 0;
+    loop(2*WIN, re = FFTB[2*ii]; im = FFTB[2*ii + 1]; FFTB[2*ii] = re*re + im*im; FFTB[2*ii + 1] = 0; ii += 1;);
+    ifft(FFTB, 2*WIN);
+    // normalised square difference: 2 r(t) / m(t), m(t) = sum of a[j]^2 + a[j+t]^2
+    mm = 2*ss;
+    NSDB[0] = mm > 0.000000000001 ? 2*(FFTB[0]/(2*WIN))/mm : 0;
+    ii = 1;
+    loop(WIN - 1,
+      a1 = ABUF[ii - 1]; a2 = ABUF[WIN - ii];
+      mm -= a1*a1 + a2*a2;
+      NSDB[ii] = mm > 0.000000000001 ? 2*(FFTB[2*ii]/(2*WIN))/mm : 0;
+      ii += 1;
+    );
+
+    // key maxima: after the first downward zero crossing, the highest point of each positive stretch
+    lo = max(2, floor(wrate/FMAX));
+    hi = min(floor(wrate/FMIN) + 2, floor(wa/2));
+    nk = 0;
+    ii = 1;
+    while (ii < hi && NSDB[ii] > 0) ( ii += 1; );
+    best = -1; bi = -1;
+    while (ii < hi) (
+      v = NSDB[ii]; vp = NSDB[ii - 1];
+      (v > 0 && vp <= 0) ? ( best = -1; bi = -1; );
+      (v > 0 && v > best) ? ( best = v; bi = ii; );
+      (v <= 0 && vp > 0 && bi >= 0) ? ( KEYI[nk] = bi; KEYV[nk] = best; nk += 1; bi = -1; );
+      ii += 1;
+    );
+    bi >= 0 ? ( KEYI[nk] = bi; KEYV[nk] = best; nk += 1; );
+
+    top = -1; jj = 0;
+    loop(nk, (KEYI[jj] >= lo && KEYV[jj] > top) ? (top = KEYV[jj]); jj += 1;);
+    top <= 0 ? (
+      show(0);
+    ) : (
+      // the first key maximum that is nearly as high as the highest
+      ti = -1; tv = 0; jj = 0;
+      while (ti < 0 && jj < nk) (
+        (KEYI[jj] >= lo && KEYV[jj] >= KTH*top) ? ( ti = KEYI[jj]; tv = KEYV[jj]; );
+        jj += 1;
+      );
+      // the note being played does not jump an octave (or more) while it still sounds
+      (disp > 0 && !onset) ? (
+        pp = wrate/disp;
+        (ti > 1.6*pp || ti < pp/1.6) ? (
+          bv = -1; bj = -1; jj = 0;
+          loop(nk,
+            (KEYI[jj] >= lo && abs(KEYI[jj] - pp) <= 0.04*pp && KEYV[jj] >= 0.6 && KEYV[jj] > bv) ? (
+              bv = KEYV[jj]; bj = KEYI[jj];
+            );
+            jj += 1;
+          );
+          bv > 0 ? (
+            // an octave apart (the same note fretted at the 12th fret, say): if the lower of the two has
+            // no odd partials, it is not sounding, and the higher one is the note
+            keep = 1;
+            ratio = ti/bj;
+            (abs(ratio - 0.5) < 0.04 || abs(ratio - 2) < 0.08) ? (
+              fl = wrate/max(ti, bj);
+              odd = bin_amp(fl, wa) + bin_amp(3*fl, wa);
+              even = bin_amp(2*fl, wa);
+              keep = bj > ti ? odd >= 0.15*even : odd < 0.15*even;
+            );
+            keep ? ( ti = bj; tv = bv; );
+          );
+        );
+      );
+      tv < 0.5 ? (
+        // no clear pitch in this sound
+        show(0);
+      ) : (
+        per = interp(ti);
+        // a later repeat of the period, for precision
+        lim = floor(wa*2/3);
+        k = floor(lim/per);
+        while (k >= 2) (
+          cc = k*per;
+          sp = max(2, floor(per/3));
+          j0 = max(2, floor(cc - sp));
+          j1 = min(lim, floor(cc + sp));
+          jb = j0; jj = j0 + 1;
+          while (jj <= j1) ( NSDB[jj] > NSDB[jb] ? (jb = jj); jj += 1; );
+          (NSDB[jb] >= 0.85*tv && NSDB[jb] >= NSDB[jb - 1] && NSDB[jb] >= NSDB[jb + 1]) ? (
+            p2 = interp(jb)/k;
+            abs(p2 - per) < 0.02*per ? (per = p2);
+            k = 0;
+          ) : (
+            k -= 1;
+          );
+        );
+        f = wrate/per;
+        g = phase_freq(f);
+        g > 0 ? (f = g);
+        show(f);
+      );
+    );
+  );
+);
+
+// ---------------------------------------------------------------------------------------------------------
+// the window (graphics thread only)
+
+function g_load(t) local(b, i)
+(
+  b = TUNS + t*8;
+  g_nstr = b[0];
+  i = 0;
+  loop(g_nstr, STRN[i] = b[1 + i]; i += 1;);
+);
+
+// the nearest string; with a string locked, that string (a reading an octave off, as can happen with a
+// harmonic, counts as that string; a string that is a few semitones out shows how far, so you know which way)
+function g_match(f) local(i, ft, c, bc, bi)
+(
+  bi = -1; bc = 100000;
+  i = 0;
+  loop(g_nstr,
+    ft = g_a4*2^((STRN[i] - 69)/12);
+    c = 1200*log(f/ft)/log(2);
+    abs(c) < abs(bc) ? ( bc = c; bi = i; );
+    i += 1;
+  );
+  g_pin >= 0 && g_pin < g_nstr ? (
+    bi = g_pin;
+    ft = g_a4*2^((STRN[bi] - 69)/12);
+    bc = 1200*log(f/ft)/log(2);
+    while (bc > 900) ( bc -= 1200; );
+    while (bc < -900) ( bc += 1200; );
+  );
+  g_si = bi;
+  g_c = bc;
+);
+
+function g_name(n) ( g_flats ? NNFL[n % 12] : NNSH[n % 12]; );
+
+// a button: style 0 plain, 1 chosen, 2 the string being heard. Returns 1 when clicked.
+// (g_pad: room kept at the right for a menu mark, for the next button only)
+function g_button(x, y, w, h, label, style) local(hot)
+(
+  hot = mouse_x >= x && mouse_x < x + w && mouse_y >= y && mouse_y < y + h;
+  style == 1 ? gfx_set(0.22, 0.42, 0.78) :
+  style == 2 ? gfx_set(0.17, 0.42, 0.26) :
+  hot ? gfx_set(0.22, 0.24, 0.29) : gfx_set(0.15, 0.16, 0.20);
+  gfx_rect(x, y, w, h);
+  style == 2 ? gfx_set(0.30, 0.85, 0.45) : gfx_set(0.30, 0.32, 0.38);
+  gfx_rect(x, y, w, h, 0);
+  gfx_set(0.93, 0.94, 0.96);
+  gfx_x = x; gfx_y = y;
+  gfx_drawstr(label, 1|4, x + w - g_pad, y + h);
+  g_pad = 0;
+  hot && g_click;
+);
+
+function g_dropmark(x, y, s)
+(
+  gfx_set(0.70, 0.72, 0.78);
+  gfx_triangle(x - s, y - s*0.5, x + s, y - s*0.5, x, y + s*0.5);
+);
+
+function g_text(x, y, s, flags, w, h)
+(
+  gfx_x = x; gfx_y = y;
+  gfx_drawstr(s, flags, x + w, y + h);
+);
+
+@slider
+mute = slider3 >= 0.5;
+inmode = floor(slider4 + 0.5);
+
+@block
+mute = slider3 >= 0.5;
+inmode = floor(slider4 + 0.5);
+
+@sample
+x = inmode == 1 ? spl0 : inmode == 2 ? spl1 : 0.5*(spl0 + spl1);
+// DC blocker, then the low-pass
+y = x - hx + hpR*hy;
+hx = x; hy = y;
+o = fa_b0*y + z1a; z1a = fa_b1*y - fa_a1*o + z2a; z2a = fa_b2*y - fa_a2*o; y = o;
+o = fb_b0*y + z1b; z1b = fb_b1*y - fb_a1*o + z2b; z2b = fb_b2*y - fb_a2*o; y = o;
+dcount += 1;
+dcount >= dec ? (
+  dcount = 0;
+  RINGB[wpos & RMASK] = y;
+  wpos += 1;
+  since += 1;
+  // keep the counters small (the ring position is unchanged: 2^30 is a multiple of its length)
+  wpos >= 1074790400 ? ( wpos -= 1073741824; onset_pos -= 1073741824; );
+  (since >= HOP && wpos >= WIN) ? ( since = 0; analyse(); );
+);
+mute ? ( spl0 = 0; spl1 = 0; );
+
+@gfx 720 430
+g_now = time_precise();
+g_dt = g_last > 0 ? min(0.1, max(0, g_now - g_last)) : 0;
+g_last = g_now;
+
+// everything is laid out on a 720 x 430 grid and scaled to the window
+g_u = min(gfx_w/720, gfx_h/430);
+g_u < 0.35 ? (g_u = 0.35);
+g_ox = max(0, floor((gfx_w - 720*g_u)/2));
+g_oy = max(0, floor((gfx_h - 430*g_u)/2));
+g_click = (mouse_cap & 1) && !(g_lastcap & 1);
+
+gfx_setfont(1, "Arial", floor(14*g_u + 0.5));
+gfx_setfont(2, "Arial", floor(17*g_u + 0.5), 'b');
+gfx_setfont(3, "Arial", floor(132*g_u + 0.5), 'b');
+gfx_setfont(4, "Arial", floor(40*g_u + 0.5), 'b');
+gfx_setfont(5, "Arial", floor(22*g_u + 0.5));
+gfx_setfont(6, "Arial", floor(24*g_u + 0.5), 'b');
+
+gfx_set(0.08, 0.09, 0.11);
+gfx_rect(0, 0, gfx_w, gfx_h);
+
+g_tun = floor(slider1 + 0.5);
+g_tun != g_tun_loaded ? ( g_load(g_tun); g_tun_loaded = g_tun; g_pin = -1; );
+g_a4 = slider2;
+g_win = slider5;
+g_flats = slider6 >= 0.5 || g_tun == 3 || g_tun == 13;
+
+// is sound arriving?
+ana_count != g_ana_seen ? ( g_ana_seen = ana_count; g_audio_t = g_now; );
+hop_db > -65 ? (g_sound_t = g_now);
+g_flowing = g_now - g_audio_t < 0.6;
+g_sound = g_flowing && g_now - g_sound_t < 1.5;
+
+// ---- top bar
+g_by = g_oy + 12*g_u; g_bh = 34*g_u;
+gfx_setfont(2);
+
+// tuning
+g_bx = g_ox + 12*g_u; g_bw = 292*g_u;
+strcpy(#g_s, TNAME[g_tun]);
+g_pad = 22*g_u;
+g_button(g_bx, g_by, g_bw, g_bh, #g_s, 0) ? (
+  strcpy(#g_menu, "");
+  g_i = 0;
+  loop(15,
+    g_i == 1 ? strcat(#g_menu, ">Guitar|");
+    g_i == 10 ? strcat(#g_menu, ">Bass|");
+    (g_i == 9 || g_i == 14) ? strcat(#g_menu, "<");
+    g_i == g_tun ? strcat(#g_menu, "!");
+    strcat(#g_menu, TMENU[g_i]);
+    strcat(#g_menu, g_i == 0 ? "||" : "|");
+    g_i += 1;
+  );
+  gfx_x = g_bx; gfx_y = g_by + g_bh;
+  g_r = gfx_showmenu(#g_menu);
+  g_r > 0 ? ( slider1 = g_r - 1; sliderchange(slider1); slider_automate(slider1); );
+  g_click = 0;
+);
+g_dropmark(g_bx + g_bw - 16*g_u, g_by + g_bh/2, 5*g_u);
+
+// A4
+g_bx = g_ox + 314*g_u; g_bw = 150*g_u;
+sprintf(#g_s, "A4 = %.1f Hz", g_a4);
+g_hot = mouse_x >= g_bx && mouse_x < g_bx + g_bw && mouse_y >= g_by && mouse_y < g_by + g_bh;
+(g_hot && mouse_wheel != 0) ? (
+  g_step = (mouse_cap & 4) || (mouse_cap & 8) ? 0.1 : 1;
+  slider2 = min(466, max(415, floor((g_a4 + g_step*sign(mouse_wheel))*10 + 0.5)/10));
+  sliderchange(slider2); slider_automate(slider2);
+  g_a4 = slider2;
+  sprintf(#g_s, "A4 = %.1f Hz", g_a4);
+);
+mouse_wheel = 0;
+g_pad = 22*g_u;
+g_button(g_bx, g_by, g_bw, g_bh, #g_s, 0) ? (
+  strcpy(#g_menu, "");
+  g_i = 0;
+  loop(13,
+    g_v = g_i == 0 ? 415 : g_i == 1 ? 430 : g_i == 2 ? 432 : g_i == 3 ? 435 : 434 + g_i;
+    abs(g_a4 - g_v) < 0.05 ? strcat(#g_menu, "!");
+    sprintf(#g_t, g_v == 440 ? "%d Hz (standard)|" : "%d Hz|", g_v);
+    strcat(#g_menu, #g_t);
+    g_i += 1;
+  );
+  strcat(#g_menu, "|#For a finer step, scroll over the button (Ctrl: 0.1 Hz)");
+  gfx_x = g_bx; gfx_y = g_by + g_bh;
+  g_r = gfx_showmenu(#g_menu);
+  (g_r > 0 && g_r <= 13) ? (
+    g_i = g_r - 1;
+    slider2 = g_i == 0 ? 415 : g_i == 1 ? 430 : g_i == 2 ? 432 : g_i == 3 ? 435 : 434 + g_i;
+    sliderchange(slider2); slider_automate(slider2);
+  );
+  g_click = 0;
+);
+g_dropmark(g_bx + g_bw - 14*g_u, g_by + g_bh/2, 5*g_u);
+
+// output
+g_bx = g_ox + 474*g_u; g_bw = 124*g_u;
+g_button(g_bx, g_by, g_bw, g_bh, mute ? "Output: muted" : "Output: on", mute ? 1 : 0) ? (
+  slider3 = slider3 >= 0.5 ? 0 : 1;
+  sliderchange(slider3); slider_automate(slider3);
+  mute = slider3 >= 0.5;
+);
+
+// options
+g_bx = g_ox + 608*g_u; g_bw = 100*g_u;
+g_pad = 22*g_u;
+g_button(g_bx, g_by, g_bw, g_bh, "Options", 0) ? (
+  g_i = floor(slider4 + 0.5);
+  strcpy(#g_menu, g_i == 0 ? "!" : "");
+  strcat(#g_menu, "Input: both channels|");
+  strcat(#g_menu, g_i == 1 ? "!" : "");
+  strcat(#g_menu, "Input: left only|");
+  strcat(#g_menu, g_i == 2 ? "!" : "");
+  strcat(#g_menu, "Input: right only||");
+  strcat(#g_menu, slider6 < 0.5 ? "!" : "");
+  strcat(#g_menu, "Note names: sharps (C#)|");
+  strcat(#g_menu, slider6 >= 0.5 ? "!" : "");
+  strcat(#g_menu, "Note names: flats (Db)||>In tune within|");
+  g_i = floor(slider5 + 0.5);
+  strcat(#g_menu, g_i == 1 ? "!" : ""); strcat(#g_menu, "1 cent|");
+  strcat(#g_menu, g_i == 2 ? "!" : ""); strcat(#g_menu, "2 cents|");
+  strcat(#g_menu, g_i == 3 ? "!" : ""); strcat(#g_menu, "3 cents|");
+  strcat(#g_menu, g_i == 5 ? "<!" : "<"); strcat(#g_menu, "5 cents");
+  gfx_x = g_bx; gfx_y = g_by + g_bh;
+  g_r = gfx_showmenu(#g_menu);
+  g_r >= 1 && g_r <= 3 ? ( slider4 = g_r - 1; sliderchange(slider4); slider_automate(slider4); );
+  g_r == 4 ? ( slider6 = 0; sliderchange(slider6); slider_automate(slider6); );
+  g_r == 5 ? ( slider6 = 1; sliderchange(slider6); slider_automate(slider6); );
+  g_r >= 6 && g_r <= 9 ? ( slider5 = g_r == 9 ? 5 : g_r - 5; sliderchange(slider5); slider_automate(slider5); );
+  g_click = 0;
+);
+g_dropmark(g_bx + g_bw - 14*g_u, g_by + g_bh/2, 5*g_u);
+
+// input level
+gfx_setfont(1);
+gfx_set(0.55, 0.58, 0.64);
+g_text(g_ox + 12*g_u, g_oy + 52*g_u, "Input", 4, 50*g_u, 16*g_u);
+g_lx = g_ox + 60*g_u; g_lw = 648*g_u; g_ly = g_oy + 57*g_u; g_lh = 6*g_u;
+gfx_set(0.15, 0.16, 0.20);
+gfx_rect(g_lx, g_ly, g_lw, g_lh);
+g_lv = g_flowing ? min(1, max(0, (hop_db + 70)/70)) : 0;
+hop_db > -3 ? gfx_set(1.0, 0.38, 0.32) : gfx_set(0.30, 0.75, 0.42);
+gfx_rect(g_lx, g_ly, g_lw*g_lv, g_lh);
+
+// ---- the reading
+g_f = disp;
+g_have = g_f > 0 && g_flowing;
+g_have ? (
+  (g_tun > 0 && g_nstr > 0) ? (
+    g_match(g_f);
+    g_noten = STRN[g_si];
+  ) : (
+    g_m = 69 + 12*log(g_f/g_a4)/log(2);
+    g_noten = floor(g_m + 0.5);
+    g_c = (g_m - g_noten)*100;
+  );
+  g_target = g_a4*2^((g_noten - 69)/12);
+  // the needle glides; it jumps when a reading first appears or the note changes
+  (!g_had || g_noten != g_lastnote) ? (g_cs = g_c) : (g_cs += (g_c - g_cs)*min(1, g_dt*14));
+  g_lastnote = g_noten;
+);
+g_had = g_have;
+g_intune = g_have && abs(g_cs) <= g_win;
+
+g_cx = g_ox + 360*g_u;
+g_have ? (
+  // note name and octave
+  strcpy(#g_n, g_name(g_noten));
+  sprintf(#g_o, "%d", floor(g_noten/12) - 1);
+  gfx_setfont(3); gfx_measurestr(#g_n, g_nw, g_nh);
+  gfx_setfont(4); gfx_measurestr(#g_o, g_ow, g_oh);
+  g_x0 = g_cx - (g_nw + 4*g_u + g_ow)/2;
+  g_intune ? gfx_set(0.35, 0.90, 0.50) : gfx_set(0.95, 0.96, 0.98);
+  gfx_setfont(3);
+  gfx_x = g_x0; gfx_y = g_oy + 70*g_u;
+  gfx_drawstr(#g_n);
+  gfx_setfont(4);
+  gfx_x = g_x0 + g_nw + 4*g_u; gfx_y = g_oy + 70*g_u + g_nh*0.80 - g_oh;
+  gfx_drawstr(#g_o);
+
+  // cents
+  g_intune ? gfx_set(0.35, 0.90, 0.50) : abs(g_cs) <= 10 ? gfx_set(1.0, 0.78, 0.30) : gfx_set(1.0, 0.45, 0.35);
+  abs(g_cs) < 99.95 ? sprintf(#g_s, "%+.1f cents", g_cs) : sprintf(#g_s, "%+.0f cents", g_cs);
+  gfx_setfont(6);
+  g_text(g_cx - 150*g_u, g_oy + 206*g_u, #g_s, 1|4, 300*g_u, 30*g_u);
+
+  // left: what it hears
+  gfx_setfont(5);
+  gfx_set(0.90, 0.91, 0.94);
+  sprintf(#g_s, "%.2f Hz", g_f);
+  g_text(g_ox + 24*g_u, g_oy + 112*g_u, #g_s, 0, 200*g_u, 26*g_u);
+  gfx_setfont(1);
+  gfx_set(0.55, 0.58, 0.64);
+  sprintf(#g_s, "target %.2f Hz", g_target);
+  g_text(g_ox + 24*g_u, g_oy + 140*g_u, #g_s, 0, 200*g_u, 18*g_u);
+  (g_tun > 0 && abs(g_c) > 50) ? (
+    g_hm = 69 + 12*log(g_f/g_a4)/log(2);
+    g_hn = floor(g_hm + 0.5);
+    sprintf(#g_s, "sounds like %s%d", g_name(g_hn), floor(g_hn/12) - 1);
+    g_text(g_ox + 24*g_u, g_oy + 160*g_u, #g_s, 0, 200*g_u, 18*g_u);
+  );
+
+  // right: which way to turn
+  gfx_setfont(6);
+  g_intune ? (
+    gfx_set(0.35, 0.90, 0.50);
+    g_text(g_ox + 496*g_u, g_oy + 112*g_u, "In tune", 2, 200*g_u, 30*g_u);
+  ) : (
+    abs(g_cs) <= 10 ? gfx_set(1.0, 0.78, 0.30) : gfx_set(1.0, 0.45, 0.35);
+    g_text(g_ox + 496*g_u, g_oy + 112*g_u, g_cs < 0 ? "Tune up" : "Tune down", 2, 200*g_u, 30*g_u);
+    gfx_setfont(1);
+    gfx_set(0.55, 0.58, 0.64);
+    g_text(g_ox + 496*g_u, g_oy + 144*g_u, g_cs < 0 ? "flat: tighten the string" : "sharp: loosen the string", 2, 200*g_u, 18*g_u);
+  );
+) : (
+  // nothing to show: say why
+  gfx_setfont(6);
+  gfx_set(0.80, 0.82, 0.86);
+  gfx_setfont(1);
+  !g_flowing ? (
+    gfx_setfont(6);
+    g_text(g_ox, g_oy + 96*g_u, "No sound is reaching the tuner", 1, 720*g_u, 30*g_u);
+    gfx_setfont(1);
+    gfx_set(0.55, 0.58, 0.64);
+    g_text(g_ox, g_oy + 138*g_u, "Arm the track for recording, set its input to the jack your instrument is plugged into,", 1, 720*g_u, 18*g_u);
+    g_text(g_ox, g_oy + 158*g_u, "and turn record monitoring on.", 1, 720*g_u, 18*g_u);
+  ) : !g_sound ? (
+    gfx_setfont(6);
+    g_text(g_ox, g_oy + 96*g_u, "Play a string", 1, 720*g_u, 30*g_u);
+    gfx_setfont(1);
+    gfx_set(0.55, 0.58, 0.64);
+    g_text(g_ox, g_oy + 138*g_u, "If the input bar above stays still while you play, turn up the gain on your audio interface.", 1, 720*g_u, 18*g_u);
+  ) : (
+    gfx_setfont(6);
+    g_text(g_ox, g_oy + 96*g_u, "Listening...", 1, 720*g_u, 30*g_u);
+    gfx_setfont(1);
+    gfx_set(0.55, 0.58, 0.64);
+    g_text(g_ox, g_oy + 138*g_u, "Play one string at a time and let it ring.", 1, 720*g_u, 18*g_u);
+  );
+);
+
+// ---- meter: -50 to +50 cents
+g_mx0 = g_ox + 70*g_u; g_mw = 580*g_u; g_mc = g_mx0 + g_mw/2; g_my = g_oy + 266*g_u;
+g_zw = g_win/50*g_mw/2;
+gfx_set(0.30, 0.85, 0.45, 0.16);
+gfx_rect(g_mc - g_zw, g_my - 14*g_u, 2*g_zw, 28*g_u);
+gfx_a = 1;
+gfx_setfont(1);
+g_i = 0;
+loop(21,
+  g_v = -50 + 5*g_i;
+  g_tx = g_mc + g_v/50*g_mw/2;
+  g_th = g_v == 0 ? 14*g_u : (g_i % 2) == 0 ? 9*g_u : 5*g_u;
+  g_v == 0 ? gfx_set(0.80, 0.82, 0.86) : gfx_set(0.40, 0.42, 0.48);
+  gfx_rect(floor(g_tx - g_u*0.5), g_my - g_th, max(1, floor(g_u + 0.5)), 2*g_th);
+  (g_i % 5) == 0 ? (
+    gfx_set(0.55, 0.58, 0.64);
+    sprintf(#g_t, g_v > 0 ? "+%d" : "%d", g_v);
+    g_text(g_tx - 30*g_u, g_my + 16*g_u, #g_t, 1, 60*g_u, 16*g_u);
+  );
+  g_i += 1;
+);
+gfx_set(0.55, 0.58, 0.64);
+g_text(g_ox + 12*g_u, g_my - 9*g_u, "flat", 0, 50*g_u, 18*g_u);
+g_text(g_ox + 658*g_u, g_my - 9*g_u, "sharp", 2, 50*g_u, 18*g_u);
+g_have ? (
+  g_nx = g_mc + max(-50, min(50, g_cs))/50*g_mw/2;
+  g_intune ? gfx_set(0.35, 0.90, 0.50) : abs(g_cs) <= 10 ? gfx_set(1.0, 0.78, 0.30) : gfx_set(1.0, 0.45, 0.35);
+  gfx_rect(g_nx - 2*g_u, g_my - 24*g_u, 4*g_u, 48*g_u);
+  gfx_triangle(g_nx - 8*g_u, g_my - 32*g_u, g_nx + 8*g_u, g_my - 32*g_u, g_nx, g_my - 22*g_u);
+);
+
+// ---- strobe: still when in tune, drifts right when sharp and left when flat
+g_sx0 = g_ox + 70*g_u; g_sw = 580*g_u; g_sy = g_oy + 306*g_u; g_sh = 24*g_u;
+gfx_set(0.12, 0.13, 0.16);
+gfx_rect(g_sx0, g_sy, g_sw, g_sh);
+g_per = 28*g_u;
+g_have ? ( g_ph += max(-60, min(60, g_cs))*3*g_u*g_dt; );
+g_ph -= g_per*floor(g_ph/g_per);
+!g_have ? gfx_set(0.22, 0.23, 0.27) : g_intune ? gfx_set(0.30, 0.80, 0.45) : gfx_set(0.40, 0.62, 0.95);
+g_x = g_sx0 - g_per + g_ph;
+while (g_x < g_sx0 + g_sw) (
+  g_a = max(g_x, g_sx0);
+  g_b = min(g_x + g_per/2, g_sx0 + g_sw);
+  g_b > g_a ? gfx_rect(g_a, g_sy + 3*g_u, g_b - g_a, g_sh - 6*g_u);
+  g_x += g_per;
+);
+gfx_setfont(1);
+gfx_set(0.45, 0.48, 0.54);
+g_text(g_ox, g_sy + g_sh + 4*g_u, "The stripes stand still when the string is in tune, drift right when sharp and left when flat.", 1, 720*g_u, 16*g_u);
+
+// ---- strings
+g_ry = g_oy + 368*g_u; g_rh = 40*g_u;
+(g_tun > 0 && g_nstr > 0) ? (
+  g_n = g_nstr + 1;
+  g_gap = 8*g_u;
+  g_rw = min(84*g_u, (696*g_u - (g_n - 1)*g_gap)/g_n);
+  g_x = g_cx - (g_n*g_rw + (g_n - 1)*g_gap)/2;
+  gfx_setfont(2);
+  g_button(g_x, g_ry, g_rw, g_rh, "Auto", g_pin < 0 ? 1 : 0) ? ( g_pin = -1; );
+  g_x += g_rw + g_gap;
+  g_i = 0;
+  loop(g_nstr,
+    sprintf(#g_t, "%s%d", g_name(STRN[g_i]), floor(STRN[g_i]/12) - 1);
+    g_st = g_pin == g_i ? 1 : (g_have && g_si == g_i) ? 2 : 0;
+    g_button(g_x, g_ry, g_rw, g_rh, #g_t, g_st) ? ( g_pin = g_pin == g_i ? -1 : g_i; );
+    g_x += g_rw + g_gap;
+    g_i += 1;
+  );
+  gfx_setfont(1);
+  gfx_set(0.45, 0.48, 0.54);
+  g_text(g_ox, g_ry + g_rh + 4*g_u, g_pin < 0 ?
+    "Auto picks the nearest string. Click a string to stay on it (handy when it is far out of tune)." :
+    "Staying on one string. Click Auto to go back to the nearest string.", 1, 720*g_u, 16*g_u);
+) : (
+  gfx_setfont(1);
+  gfx_set(0.55, 0.58, 0.64);
+  g_text(g_ox, g_ry + 4*g_u, "Chromatic: shows the nearest note. Pick a tuning at the top left to tune string by string.", 1, 720*g_u, 18*g_u);
+);
+
+g_lastcap = mouse_cap;
